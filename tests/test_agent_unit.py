@@ -1,6 +1,6 @@
 import pytest
 from unittest.mock import MagicMock, Mock, patch, ANY
-from datetime import datetime
+from datetime import datetime, timezone
 import gevent
 from typing import Set, Dict
 import json
@@ -9,6 +9,7 @@ from volttron.utils import format_timestamp, get_aware_utc_now
 from platform_driver.agent import PlatformDriverAgent, PlatformDriverConfig, STATUS_BAD, DriverAgent, PointNode
 from platform_driver.overrides import OverrideError
 from platform_driver.constants import RESERVATION_RESULT_TOPIC
+from volttron.driver.base.config import DataSource, PointConfig
 from volttron.utils.jsonrpc import RemoteError
 
 from volttron.client.messaging import topics as t
@@ -1941,100 +1942,105 @@ class TestPDAAgentLast:
 
     def test_last_default(self, PDA):
         """Test last method with default arguments."""
-        point_mock = MagicMock(topic="point1",
-                               last_value="value1",
-                               last_updated="2023-01-01T00:00:00Z")
+        point_mock = MagicMock(topic="point1", last_value="value1", last_updated=UPDATED_1)
         PDA.equipment_tree.find_points.return_value = [point_mock]
 
         result = PDA.last(topic="topic")
-        expected = {"point1": {"value": "value1", "updated": "2023-01-01T00:00:00Z"}}
+        expected = {"point1": {"value": "value1", "updated": UPDATED_1.isoformat()}}
         assert result == expected
         PDA.equipment_tree.find_points.assert_called_once_with("topic", None)
+
+    def test_last_with_data_source(self, PDA):
+        """last passes data_source through: each point also reports its Data Source."""
+        point_mock = MagicMock(topic="point1", last_value="value1", last_updated=UPDATED_1,
+                               data_source=DataSource.POLL_ONCE)
+        PDA.equipment_tree.find_points.return_value = [point_mock]
+
+        result = PDA.last(topic="topic", data_source=True)
+        assert result == {"point1": {"value": "value1", "updated": UPDATED_1.isoformat(), "data_source": "poll_once"}}
+
+    def test_semantic_last_with_data_source(self, PDA):
+        """semantic_last passes data_source through as well."""
+        point_mock = MagicMock(topic="point1", last_value=7, last_updated=None, data_source=DataSource.STATIC)
+        PDA.semantic_query = MagicMock(return_value=["point1"])
+        PDA.equipment_tree.find_points.return_value = [point_mock]
+
+        result = PDA.semantic_last("query", data_source=True)
+        assert result == {"point1": {"value": 7, "updated": None, "data_source": "static"}}
+        PDA.equipment_tree.find_points.assert_called_once_with(["point1"])
+
+
+UPDATED_1 = datetime(2024, 1, 1, tzinfo=timezone.utc)
+UPDATED_2 = datetime(2024, 1, 2, tzinfo=timezone.utc)
+
+
+def _point(topic, last_value, last_updated, data_source=DataSource.SHORT_POLL):
+    point = Mock()
+    point.topic = topic
+    point.last_value = last_value
+    point.last_updated = last_updated
+    point.data_source = data_source
+    return point
 
 
 class TestPDAUnderscoreLast:
     """Tests for the _last static method in PlatformDriverAgent."""
 
-    def test_last_value_updated(self):
+    @pytest.fixture
+    def points(self):
+        return [_point("topic1", "value1", UPDATED_1, DataSource.SHORT_POLL),
+                _point("topic2", "value2", UPDATED_2, DataSource.POLL_ONCE)]
+
+    def test_last_value_updated(self, points):
         """Verify _last returns both value and updated information."""
-        # Arrange
-        point1 = Mock()
-        point1.topic = "topic1"
-        point1.last_value = "value1"
-        point1.last_updated = "2024-01-01T00:00:00Z"
+        result = PlatformDriverAgent._last(points, True, True)
+        assert result == {"topic1": {"value": "value1", "updated": UPDATED_1.isoformat()},
+                          "topic2": {"value": "value2", "updated": UPDATED_2.isoformat()}}
 
-        point2 = Mock()
-        point2.topic = "topic2"
-        point2.last_value = "value2"
-        point2.last_updated = "2024-01-02T00:00:00Z"
-
-        points = [point1, point2]
-        value = True
-        updated = True
-
-        # Act
-        result = PlatformDriverAgent._last(points, value, updated)
-
-        # Assert
-        expected = {
-            "topic1": {
-                "value": "value1",
-                "updated": "2024-01-01T00:00:00Z"
-            },
-            "topic2": {
-                "value": "value2",
-                "updated": "2024-01-02T00:00:00Z"
-            }
-        }
-        assert result == expected
-
-    def test_last_value_only(self):
+    def test_last_value_only(self, points):
         """Ensure _last returns only value information."""
-        # Arrange
-        point1 = Mock()
-        point1.topic = "topic1"
-        point1.last_value = "value1"
-        point1.last_updated = "2024-01-01T00:00:00Z"
+        result = PlatformDriverAgent._last(points, True, False)
+        assert result == {"topic1": "value1", "topic2": "value2"}
 
-        point2 = Mock()
-        point2.topic = "topic2"
-        point2.last_value = "value2"
-        point2.last_updated = "2024-01-02T00:00:00Z"
-
-        points = [point1, point2]
-        value = True
-        updated = False
-
-        # Act
-        result = PlatformDriverAgent._last(points, value, updated)
-
-        # Assert
-        expected = {"topic1": "value1", "topic2": "value2"}
-        assert result == expected
-
-    def test_last_updated_only(self):
+    def test_last_updated_only(self, points):
         """Confirm _last returns only updated information."""
-        # Arrange
-        point1 = Mock()
-        point1.topic = "topic1"
-        point1.last_value = "value1"
-        point1.last_updated = "2024-01-01T00:00:00Z"
+        result = PlatformDriverAgent._last(points, False, True)
+        assert result == {"topic1": UPDATED_1.isoformat(), "topic2": UPDATED_2.isoformat()}
 
-        point2 = Mock()
-        point2.topic = "topic2"
-        point2.last_value = "value2"
-        point2.last_updated = "2024-01-02T00:00:00Z"
+    def test_never_updated_point(self):
+        """A point that has not been read yet has no update time."""
+        result = PlatformDriverAgent._last([_point("topic1", None, None)], True, True)
+        assert result == {"topic1": {"value": None, "updated": None}}
 
-        points = [point1, point2]
-        value = False
-        updated = True
+    def test_data_source_with_value_and_updated(self, points):
+        """With data_source, each point's dict also carries its Data Source as its configured string."""
+        result = PlatformDriverAgent._last(points, True, True, data_source=True)
+        assert result == {
+            "topic1": {"value": "value1", "updated": UPDATED_1.isoformat(), "data_source": "short_poll"},
+            "topic2": {"value": "value2", "updated": UPDATED_2.isoformat(), "data_source": "poll_once"}}
 
-        # Act
-        result = PlatformDriverAgent._last(points, value, updated)
+    @pytest.mark.parametrize("value, updated, keys", [(True, False, {"value", "data_source"}),
+                                                      (False, True, {"updated", "data_source"}),
+                                                      (False, False, {"data_source"})])
+    def test_data_source_keeps_dict_form(self, points, value, updated, keys):
+        """With data_source the result is always a dict per point, holding only what was asked for."""
+        result = PlatformDriverAgent._last(points, value, updated, data_source=True)
+        assert {topic: set(entry) for topic, entry in result.items()} == {"topic1": keys, "topic2": keys}
+        assert result["topic2"]["data_source"] == "poll_once"
 
-        # Assert
-        expected = {"topic1": "2024-01-01T00:00:00Z", "topic2": "2024-01-02T00:00:00Z"}
-        assert result == expected
+    def test_data_source_of_every_kind(self):
+        """Every Data Source is reported by its configured name."""
+        points = [_point(f"topic_{source.value}", 1, UPDATED_1, source) for source in DataSource]
+        result = PlatformDriverAgent._last(points, True, True, data_source=True)
+        assert {entry["data_source"] for entry in result.values()} == {source.value for source in DataSource}
+
+    def test_data_source_from_real_point_node(self):
+        """A real PointNode reports the Data Source of its point configuration."""
+        node = PointNode(PointConfig(volttron_point_name="point", data_source="poll_once"),
+                         tag="point", identifier="devices/campus/building/device/point",
+                         topic="campus/building/device/point")
+        result = PlatformDriverAgent._last([node], True, True, data_source=True)
+        assert result == {"campus/building/device/point": {"value": None, "updated": None, "data_source": "poll_once"}}
 
 
 class TestPDAStartAndStopMethods:

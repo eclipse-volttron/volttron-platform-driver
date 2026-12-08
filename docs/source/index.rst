@@ -75,6 +75,9 @@ as well as for the management of reservations and polling.
 .. image:: files/modbus_get_flow.svg
 
 * Last known values may be retrieved without making a new request to the equipment using the ``last`` method.
+  It returns each point's last value and the time it was read; with ``data_source=True`` it also returns the point's
+  configured Data Source (``short_poll``, ``poll_once``, ``static`` and so on), so an agent that starts after a
+  ``poll_once`` point was published can recover its value and know it will not be read again.
 
 .. image:: files/last_data_flow.svg
 

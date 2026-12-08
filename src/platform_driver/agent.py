@@ -530,12 +530,12 @@ class PlatformDriverAgent(Agent):
 
     @RPC.export
     def last(self, topic: str | Sequence[str] | Set[str] = None, regex: str = None,
-             value: bool = True, updated: bool = True) -> dict:
+             value: bool = True, updated: bool = True, data_source: bool = False) -> dict:
         points = self.equipment_tree.find_points(topic, regex)
-        return self._last(points, value, updated)
+        return self._last(points, value, updated, data_source)
 
     @RPC.export
-    def semantic_last(self, query: str, value: bool = True, updated: bool = True) -> dict:
+    def semantic_last(self, query: str, value: bool = True, updated: bool = True, data_source: bool = False) -> dict:
         # 1. Get the list of topic strings
         exact_matches = self.semantic_query(query)
 
@@ -544,10 +544,29 @@ class PlatformDriverAgent(Agent):
         points = self.equipment_tree.find_points(exact_matches)
 
         # 3. Pass the point objects to _last
-        return self._last(points, value, updated)
+        return self._last(points, value, updated, data_source)
 
     @staticmethod
-    def _last(points: Iterable[PointNode], value: bool, updated: bool):
+    def _last(points: Iterable[PointNode], value: bool, updated: bool, data_source: bool = False):
+        """Last known values and update times of ``points``, by point topic.
+
+        Without ``data_source`` the shape is unchanged: ``{'value', 'updated'}`` per point when both are asked for,
+        otherwise just the one that is. With ``data_source`` every point maps to a dict of the requested ``value`` and
+        ``updated`` plus ``data_source``, the point's Data Source (``short_poll``, ``poll_once``, ``static``, ...), so
+        a caller can tell a value that will be read again from one that will not.
+        """
+        if data_source:
+            return_dict = {}
+            for p in points:
+                entry = {}
+                if value:
+                    entry['value'] = p.last_value
+                if updated:
+                    entry['updated'] = p.last_updated.isoformat() if p.last_updated else None
+                source = p.data_source
+                entry['data_source'] = getattr(source, 'value', source)
+                return_dict[p.topic] = entry
+            return return_dict
         if value:
             if updated:
                 return_dict = {p.topic: {

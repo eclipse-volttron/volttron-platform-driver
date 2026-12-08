@@ -550,34 +550,23 @@ class PlatformDriverAgent(Agent):
     def _last(points: Iterable[PointNode], value: bool, updated: bool, data_source: bool = False):
         """Last known values and update times of ``points``, by point topic.
 
-        Without ``data_source`` the shape is unchanged: ``{'value', 'updated'}`` per point when both are asked for,
-        otherwise just the one that is. With ``data_source`` every point maps to a dict of the requested ``value`` and
-        ``updated`` plus ``data_source``, the point's Data Source (``short_poll``, ``poll_once``, ``static``, ...), so
-        a caller can tell a value that will be read again from one that will not.
+        Each point maps to a dict of the requested keys: ``value``, ``updated`` and ``data_source``, the point's Data
+        Source (``short_poll``, ``poll_once``, ``static``, ...), which tells a caller whether the value will be read
+        again. When exactly one key is requested and it is not ``data_source``, each point maps to that value alone.
         """
-        if data_source:
-            return_dict = {}
-            for p in points:
-                entry = {}
-                if value:
-                    entry['value'] = p.last_value
-                if updated:
-                    entry['updated'] = p.last_updated.isoformat() if p.last_updated else None
-                source = p.data_source
-                entry['data_source'] = getattr(source, 'value', source)
-                return_dict[p.topic] = entry
-            return return_dict
-        if value:
-            if updated:
-                return_dict = {p.topic: {
-                    'value': p.last_value,
-                    'updated': (p.last_updated.isoformat() if p.last_updated else None)} for p in points
-                }
-            else:
-                return_dict = {p.topic: p.last_value for p in points}
-        else:
-            return_dict = {p.topic: (p.last_updated.isoformat() if p.last_updated else None) for p in points}
-        return return_dict
+        if not (value or updated or data_source):
+            updated = True                  # asking for nothing has always returned the update times
+        getters = {
+            'value': lambda p: p.last_value,
+            'updated': lambda p: p.last_updated.isoformat() if p.last_updated else None,
+            'data_source': lambda p: getattr(p.data_source, 'value', p.data_source),
+        }
+        requested = {'value': value, 'updated': updated, 'data_source': data_source}
+        wanted = {key: getters[key] for key, on in requested.items() if on}
+        if len(wanted) == 1 and not data_source:
+            (get,) = wanted.values()
+            return {p.topic: get(p) for p in points}
+        return {p.topic: {key: get(p) for key, get in wanted.items()} for p in points}
 
     @RPC.export
     def call(self, method: str, topic: str | Sequence[str] | Set[str] = None, regex: str = None,

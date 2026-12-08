@@ -2007,6 +2007,11 @@ class TestPDAUnderscoreLast:
         result = PlatformDriverAgent._last(points, False, True)
         assert result == {"topic1": UPDATED_1.isoformat(), "topic2": UPDATED_2.isoformat()}
 
+    def test_nothing_requested_returns_update_times(self, points):
+        """value=False and updated=False has always returned the update times; that stays so."""
+        result = PlatformDriverAgent._last(points, False, False)
+        assert result == {"topic1": UPDATED_1.isoformat(), "topic2": UPDATED_2.isoformat()}
+
     def test_never_updated_point(self):
         """A point that has not been read yet has no update time."""
         result = PlatformDriverAgent._last([_point("topic1", None, None)], True, True)

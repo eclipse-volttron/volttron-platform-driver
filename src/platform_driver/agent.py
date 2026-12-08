@@ -530,12 +530,12 @@ class PlatformDriverAgent(Agent):
 
     @RPC.export
     def last(self, topic: str | Sequence[str] | Set[str] = None, regex: str = None,
-             value: bool = True, updated: bool = True) -> dict:
+             value: bool = True, updated: bool = True, data_source: bool = False) -> dict:
         points = self.equipment_tree.find_points(topic, regex)
-        return self._last(points, value, updated)
+        return self._last(points, value, updated, data_source)
 
     @RPC.export
-    def semantic_last(self, query: str, value: bool = True, updated: bool = True) -> dict:
+    def semantic_last(self, query: str, value: bool = True, updated: bool = True, data_source: bool = False) -> dict:
         # 1. Get the list of topic strings
         exact_matches = self.semantic_query(query)
 
@@ -544,21 +544,29 @@ class PlatformDriverAgent(Agent):
         points = self.equipment_tree.find_points(exact_matches)
 
         # 3. Pass the point objects to _last
-        return self._last(points, value, updated)
+        return self._last(points, value, updated, data_source)
 
     @staticmethod
-    def _last(points: Iterable[PointNode], value: bool, updated: bool):
-        if value:
-            if updated:
-                return_dict = {p.topic: {
-                    'value': p.last_value,
-                    'updated': (p.last_updated.isoformat() if p.last_updated else None)} for p in points
-                }
-            else:
-                return_dict = {p.topic: p.last_value for p in points}
-        else:
-            return_dict = {p.topic: (p.last_updated.isoformat() if p.last_updated else None) for p in points}
-        return return_dict
+    def _last(points: Iterable[PointNode], value: bool, updated: bool, data_source: bool = False):
+        """Last known values and update times of ``points``, by point topic.
+
+        Each point maps to a dict of the requested keys: ``value``, ``updated`` and ``data_source``, the point's Data
+        Source (``short_poll``, ``poll_once``, ``static``, ...), which tells a caller whether the value will be read
+        again. When exactly one key is requested and it is not ``data_source``, each point maps to that value alone.
+        """
+        if not (value or updated or data_source):
+            updated = True                  # asking for nothing has always returned the update times
+        getters = {
+            'value': lambda p: p.last_value,
+            'updated': lambda p: p.last_updated.isoformat() if p.last_updated else None,
+            'data_source': lambda p: getattr(p.data_source, 'value', p.data_source),
+        }
+        requested = {'value': value, 'updated': updated, 'data_source': data_source}
+        wanted = {key: getters[key] for key, on in requested.items() if on}
+        if len(wanted) == 1 and not data_source:
+            (get,) = wanted.values()
+            return {p.topic: get(p) for p in points}
+        return {p.topic: {key: get(p) for key, get in wanted.items()} for p in points}
 
     @RPC.export
     def call(self, method: str, topic: str | Sequence[str] | Set[str] = None, regex: str = None,

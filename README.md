@@ -88,13 +88,14 @@ set(value: any, topic: str | Sequence | Set = None, regex: str = None) -> (dict,
 revert(topic: str | Sequence | Set = None, regex: str = None) -> (dict, dict)
 ```
 ```
-last(topic: str | Sequence | Set = None, regex: str = None, value: bool = True, updated:bool = True) -> dict
+last(topic: str | Sequence | Set = None, regex: str = None, value: bool = True, updated: bool = True, data_source: bool = False) -> dict
 ```
 
 Astute observers will notice that these methods largely share common arguments,
 which are described below. Set also takes a value or mapping of values which will be
 written to points. Last can also be configured to return values, update times, or both
-(using the value and updated boolean arguments).
+(using the value and updated boolean arguments). With `data_source=True`, each point instead maps to a dict
+of what was requested plus `data_source`, its configured Data Source (for example `short_poll` or `poll_once`).
 
 They each return two dicts --- the first for results and the second for errors.
 The last method, which returns last known values and/or updated times for a set of points,

@@ -33,6 +33,15 @@ class TestQueriesWithSeveralTopicsOnARealTree:
         PDA.semantic_query = MagicMock(return_value=['devices/site/pv/W', 'devices/site/pv/W_SF'])
         assert set(PDA.semantic_last('query')) == {'site/pv/W', 'site/pv/W_SF'}
 
+    def test_enable_and_disable_with_a_list_of_topics(self, PDA):
+        PDA._add_fields_to_device_configuration_for_save = MagicMock()
+        PDA.disable(['devices/site/pv/W', 'site/pv/Hz'])
+        assert sorted(p.identifier for p in PDA.equipment_tree.find_points('site/pv') if p.config.active is False) == [
+            'devices/site/pv/Hz', 'devices/site/pv/W']
+        PDA.semantic_query = MagicMock(return_value=['devices/site/pv/W'])
+        PDA.semantic_enable('query')
+        assert PDA.equipment_tree.get_node('devices/site/pv/W').config.active is True
+
     def test_an_empty_list_of_topics_selects_no_point(self, PDA):
         assert PDA.last([]) == {} and PDA.build_query_plan([]) == {}
 

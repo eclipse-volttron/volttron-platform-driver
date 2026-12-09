@@ -127,3 +127,12 @@ def test_find_points_with_one_topic_is_unchanged(nested):
     assert {p.identifier for p in tree.find_points(BESS)} == {f'{BESS}/SOC', f'{BESS}/Power', f'{METER}/Volts AN',
                                                               f'{METER}/Watts'}
     assert {p.identifier for p in tree.find_points('PNNL/-/BESS/SOC')} == {f'{BESS}/SOC'}
+
+
+def test_resolve_query_with_several_topics_returns_the_named_nodes(nested):
+    """Devices and points by name (enable and disable select both), or their points with return_leaves."""
+    tree, *_ = nested
+    assert [n.identifier for n in tree.resolve_query([METER, f'{BESS}/SOC'])] == [METER, f'{BESS}/SOC']
+    assert {n.identifier for n in tree.resolve_query([METER], return_leaves=True)} == {f'{METER}/Volts AN', f'{METER}/Watts'}
+    assert {p.identifier for p in tree.find_points([METER, f'{BESS}/SOC'])} == {f'{METER}/Volts AN', f'{METER}/Watts',
+                                                                              f'{BESS}/SOC'}

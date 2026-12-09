@@ -38,7 +38,7 @@ classifiers = [
 [tool.poetry.dependencies]
 python = ">=3.10,<4.0"
 argcomplete = ">=3.6.2"
-treelib = ">=1.7.0"
+volttron-lib-tree = ">=2.0.0rc7"     # resolve_query with topic lists and wildcards (volttron-lib-tree #18)
 volttron-lib-base-driver = ">=2.0.0rc7"
 # volttron-lib-topic-tree = { path = "../volttron-lib-topic-tree", develop = true }
 

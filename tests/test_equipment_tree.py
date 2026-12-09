@@ -97,3 +97,42 @@ def test_segment_config_applies_to_an_existing_segment(tree):
     tree.add_segment('devices/PNNL/SEB', EquipmentConfig(group='plant'))
     assert tree.get_node('devices/PNNL/SEB').group == 'plant'
     assert tree.get_group(f'{METER}/Watts') == 'plant'
+
+
+# ---- find_points with several topics ------------------------------------------------------------------------------
+@pytest.mark.parametrize('topics', [[f'{BESS}/SOC', f'{METER}/Watts'], (f'{BESS}/SOC', f'{METER}/Watts'),
+                                    {f'{BESS}/SOC', f'{METER}/Watts'}, frozenset({f'{BESS}/SOC', f'{METER}/Watts'})])
+def test_find_points_takes_several_topics_as_exact_matches(nested, topics):
+    tree, *_ = nested
+    assert {p.identifier for p in tree.find_points(topics)} == {f'{BESS}/SOC', f'{METER}/Watts'}
+
+
+def test_find_points_takes_topics_with_or_without_the_root(nested):
+    tree, *_ = nested
+    without_root = [f'{BESS}/SOC'.removeprefix('devices/'), f'/{METER}/Watts'.replace('/devices/', '')]
+    assert {p.identifier for p in tree.find_points(without_root)} == {f'{BESS}/SOC', f'{METER}/Watts'}
+    assert {p.identifier for p in tree.find_points(exact_matches=without_root)} == {f'{BESS}/SOC', f'{METER}/Watts'}
+
+
+def test_find_points_with_several_topics_skips_unknown_ones_and_applies_the_regex(nested):
+    tree, *_ = nested
+    topics = [f'{BESS}/SOC', f'{BESS}/Power', f'{BESS}/Nope']
+    assert {p.identifier for p in tree.find_points(topics)} == {f'{BESS}/SOC', f'{BESS}/Power'}
+    assert {p.identifier for p in tree.find_points(topics, regex='Pow')} == {f'{BESS}/Power'}
+    assert list(tree.find_points([])) == []                  # no topics named: no point, not the whole tree
+
+
+def test_find_points_with_one_topic_is_unchanged(nested):
+    tree, *_ = nested
+    assert {p.identifier for p in tree.find_points(BESS)} == {f'{BESS}/SOC', f'{BESS}/Power', f'{METER}/Volts AN',
+                                                              f'{METER}/Watts'}
+    assert {p.identifier for p in tree.find_points('PNNL/-/BESS/SOC')} == {f'{BESS}/SOC'}
+
+
+def test_resolve_query_with_several_topics_returns_the_named_nodes(nested):
+    """Devices and points by name (enable and disable select both), or their points with return_leaves."""
+    tree, *_ = nested
+    assert [n.identifier for n in tree.resolve_query([METER, f'{BESS}/SOC'])] == [METER, f'{BESS}/SOC']
+    assert {n.identifier for n in tree.resolve_query([METER], return_leaves=True)} == {f'{METER}/Volts AN', f'{METER}/Watts'}
+    assert {p.identifier for p in tree.find_points([METER, f'{BESS}/SOC'])} == {f'{METER}/Volts AN', f'{METER}/Watts',
+                                                                              f'{BESS}/SOC'}

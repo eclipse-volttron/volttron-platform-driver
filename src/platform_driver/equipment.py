@@ -402,8 +402,10 @@ class EquipmentTree(TopicTree):
             devices = [self[n] for n in self.expand_tree(nid) if self[n].is_device]
         return devices
 
-    def find_points(self, topic_pattern: str = '', regex: str = None, exact_matches: Iterable = None
+    def find_points(self, topic_pattern: str | Iterable[str] = '', regex: str = None, exact_matches: Iterable = None
                     ) -> Iterable[PointNode]:
+        """The points among the nodes ``resolve_query`` (volttron-lib-tree) finds: one topic pattern, or several topics
+        as exact matches."""
         return (p for p in self.resolve_query(topic_pattern, regex, exact_matches, return_leaves=True) if p.is_point)
 
     def raise_on_locks(self, node: EquipmentNode, requester: str):

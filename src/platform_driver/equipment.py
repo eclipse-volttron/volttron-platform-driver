@@ -402,9 +402,25 @@ class EquipmentTree(TopicTree):
             devices = [self[n] for n in self.expand_tree(nid) if self[n].is_device]
         return devices
 
-    def find_points(self, topic_pattern: str = '', regex: str = None, exact_matches: Iterable = None
+    def find_points(self, topic_pattern: str | Iterable[str] = '', regex: str = None, exact_matches: Iterable = None
                     ) -> Iterable[PointNode]:
+        """The points matching ``topic_pattern`` (a topic, where ``-`` stands for any one segment), ``regex`` and
+        ``exact_matches`` (topics of points). ``topic_pattern`` may also be several topics (a list, tuple or set),
+        which are then exact matches; an empty collection matches no point. Topics may leave out the root
+        (``devices``)."""
+        if isinstance(topic_pattern, (list, tuple, set, frozenset)):
+            exact_matches = [*(exact_matches or ()), *topic_pattern]
+            if not exact_matches:
+                return iter(())             # no topics named: nothing, not the whole tree
+            topic_pattern = None
+        if exact_matches:
+            exact_matches = {self._rooted(topic) for topic in exact_matches}
         return (p for p in self.resolve_query(topic_pattern, regex, exact_matches, return_leaves=True) if p.is_point)
+
+    def _rooted(self, topic) -> str:
+        """``topic`` as a node identifier: beneath the root, whether or not it names the root itself."""
+        topic = str(topic).strip('/')
+        return topic if topic == self.root or topic.startswith(f'{self.root}/') else f'{self.root}/{topic}'
 
     def raise_on_locks(self, node: EquipmentNode, requester: str):
         # TODO: Raising is expensive compared to just checking and handling it. Do we actually need to raise?

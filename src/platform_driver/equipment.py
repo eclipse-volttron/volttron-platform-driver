@@ -24,7 +24,6 @@
 
 import gevent
 import logging
-import re
 
 from datetime import datetime, timedelta
 from importlib.metadata import distribution, PackageNotFoundError
@@ -403,32 +402,11 @@ class EquipmentTree(TopicTree):
             devices = [self[n] for n in self.expand_tree(nid) if self[n].is_device]
         return devices
 
-    def resolve_query(self, topic_pattern: str | Iterable[str] = '', regex: str = None, exact_matches: Iterable = None,
-                      return_leaves=False) -> Iterable:
-        """The nodes matching ``topic_pattern`` (a topic, where ``-`` stands for any one segment), ``regex`` and
-        ``exact_matches`` (topics of nodes). ``topic_pattern`` may also be several topics (a list, tuple or set), which
-        are then exact matches; an empty collection matches nothing. Topics may leave out the root (``devices``)."""
-        if isinstance(topic_pattern, (list, tuple, set, frozenset)):
-            # The named nodes themselves (no pattern, which the tree would read as the whole tree), or their leaves.
-            nids = [nid for nid in dict.fromkeys(self._rooted(t) for t in [*(exact_matches or ()), *topic_pattern])
-                    if self.contains(nid)]
-            if return_leaves:
-                nids = list(dict.fromkeys(leaf.identifier for nid in nids for leaf in self.leaves(nid)))
-            pattern = re.compile(regex) if regex else None
-            return (self.get_node(nid) for nid in nids if not pattern or pattern.search(nid))
-        if exact_matches:
-            exact_matches = {self._rooted(topic) for topic in exact_matches}
-        return super().resolve_query(topic_pattern, regex, exact_matches, return_leaves=return_leaves)
-
     def find_points(self, topic_pattern: str | Iterable[str] = '', regex: str = None, exact_matches: Iterable = None
                     ) -> Iterable[PointNode]:
-        """The points among the nodes :meth:`resolve_query` finds (one topic or several, see there)."""
+        """The points among the nodes ``resolve_query`` (volttron-lib-tree) finds: one topic pattern, or several topics
+        as exact matches."""
         return (p for p in self.resolve_query(topic_pattern, regex, exact_matches, return_leaves=True) if p.is_point)
-
-    def _rooted(self, topic) -> str:
-        """``topic`` as a node identifier: beneath the root, whether or not it names the root itself."""
-        topic = str(topic).strip('/')
-        return topic if topic == self.root or topic.startswith(f'{self.root}/') else f'{self.root}/{topic}'
 
     def raise_on_locks(self, node: EquipmentNode, requester: str):
         # TODO: Raising is expensive compared to just checking and handling it. Do we actually need to raise?

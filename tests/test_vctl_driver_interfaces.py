@@ -1,0 +1,114 @@
+"""vctl driver interface install / remove (also vdrv): the command does the work, through the control service on
+modular and with pip on Monolithic (platform-driver #89)."""
+import argparse
+import sys
+import types
+
+import pytest
+
+from volttron.plugins.vctl.driver import parser
+
+
+class Conn:
+    """A control connection that records each call with the peer it was addressed to."""
+
+    def __init__(self):
+        self.peer = parser.PEER
+        self.calls = []
+
+    def call(self, method, *args, **kwargs):
+        self.calls.append((self.peer, method, args, kwargs))
+        return None
+
+
+@pytest.fixture
+def conn(monkeypatch):
+    c = Conn()
+    monkeypatch.setattr(parser, 'connection', lambda opts=None: c)
+    return c
+
+
+@pytest.fixture
+def install_lib(monkeypatch):
+    """vctl's install_lib_vctl, without importing volttron.client.commands (which patches gevent on import)."""
+    seen = []
+
+    def install_lib_vctl(opts):
+        seen.append((opts.connection.peer, opts.install_path, opts.force, opts.pre_release))
+        if opts.install_path == 'volttron-lib-broken-driver':
+            raise ValueError('Library was not installed properly.')
+
+    commands = types.ModuleType('volttron.client.commands')
+    install_parser = types.ModuleType('volttron.client.commands.install_parser')
+    install_parser.install_lib_vctl = install_lib_vctl
+    monkeypatch.setitem(sys.modules, 'volttron.client.commands', commands)
+    monkeypatch.setitem(sys.modules, 'volttron.client.commands.install_parser', install_parser)
+    return seen
+
+
+def opts(name, force=False, pre_release=False):
+    return argparse.Namespace(name=name, force=force, pre_release=pre_release, connection=None)
+
+
+def test_short_and_full_names():
+    assert parser.interface_package('modbus') == 'volttron-lib-modbus-driver'
+    assert parser.interface_package('volttron-lib-bacnet-driver') == 'volttron-lib-bacnet-driver'
+
+
+def test_sources(tmp_path):
+    poetry = tmp_path / 'poetry'; poetry.mkdir()
+    (poetry / 'pyproject.toml').write_text('[tool.poetry]\nname = "volttron-lib-x-driver"\n')
+    pep621 = tmp_path / 'pep621'; pep621.mkdir()
+    (pep621 / 'pyproject.toml').write_text('[project]\nname = "volttron-lib-y-driver"\n')
+    wheel = tmp_path / 'volttron_lib_z_driver-2.0.0-py3-none-any.whl'; wheel.write_bytes(b'')
+    assert parser.interface_source(str(poetry)) == ('volttron-lib-x-driver', str(poetry.resolve()))
+    assert parser.interface_source(str(pep621)) == ('volttron-lib-y-driver', str(pep621.resolve()))
+    assert parser.interface_source(str(wheel)) == ('volttron-lib-z-driver', str(wheel.resolve()))
+    assert parser.interface_source('modbus') == ('volttron-lib-modbus-driver', 'volttron-lib-modbus-driver')
+
+
+def test_modular_install_goes_through_the_control_service(monkeypatch, conn, install_lib):
+    monkeypatch.setattr(parser, '_modular', lambda: True)
+    assert parser.driver_interface_install(opts('modbus', force=True, pre_release=True)) is True
+    assert install_lib == [(parser.CONTROL, 'volttron-lib-modbus-driver', True, True)]
+    assert conn.peer == parser.PEER                            # restored for the driver commands that follow
+
+
+def test_modular_install_failure_is_reported(monkeypatch, conn, install_lib, capsys):
+    monkeypatch.setattr(parser, '_modular', lambda: True)
+    assert parser.driver_interface_install(opts('broken')) is False
+    assert 'Failed to install driver interface broken' in capsys.readouterr().err
+    assert conn.peer == parser.PEER
+
+
+def test_modular_remove_goes_through_the_control_service(monkeypatch, conn):
+    monkeypatch.setattr(parser, '_modular', lambda: True)
+    assert parser.driver_interface_remove(opts('modbus')) is True
+    assert conn.calls == [(parser.CONTROL, 'remove_library', ('volttron-lib-modbus-driver',), {})]
+    assert conn.peer == parser.PEER
+
+
+def test_monolithic_install_uses_pip_here_and_skips_what_the_platform_provides(monkeypatch):
+    monkeypatch.setattr(parser, '_modular', lambda: False)
+    runs = []
+    monkeypatch.setattr(parser, '_pip', lambda *args: runs.append(args))
+    import importlib.metadata
+    monkeypatch.setattr(importlib.metadata, 'requires', lambda name: [
+        'volttron-lib-base-driver>=2.0', 'volttron (>=9.0)', 'pymodbus>=3.6', 'umodbus ; extra == "testing"', 'Python_Dateutil'])
+    assert parser.driver_interface_install(opts('modbus', pre_release=True)) is True
+    assert runs == [('install', '--no-deps', '--pre', 'volttron-lib-modbus-driver'),
+                    ('install', 'pymodbus>=3.6', 'Python_Dateutil')]
+
+
+def test_monolithic_remove_uses_pip(monkeypatch):
+    monkeypatch.setattr(parser, '_modular', lambda: False)
+    runs = []
+    monkeypatch.setattr(parser, '_pip', lambda *args: runs.append(args))
+    assert parser.driver_interface_remove(opts('volttron-lib-modbus-driver')) is True
+    assert runs == [('uninstall', '-y', 'volttron-lib-modbus-driver')]
+
+
+def test_the_agent_no_longer_installs_interfaces():
+    from platform_driver.agent import PlatformDriverAgent
+    assert not hasattr(PlatformDriverAgent, 'add_interface') and not hasattr(PlatformDriverAgent, 'remove_interface')
+    assert hasattr(PlatformDriverAgent, 'list_interfaces')

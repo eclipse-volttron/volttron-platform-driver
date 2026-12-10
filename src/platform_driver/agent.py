@@ -25,29 +25,18 @@
 import gevent
 import logging
 import re
-import subprocess
 import sys
 
 from collections import defaultdict
 from datetime import datetime
 from gevent.event import Event
 from importlib.metadata import distribution, PackageNotFoundError
-from pathlib import Path
 from pkgutil import iter_modules
 from pydantic import ValidationError
 from typing import Any, Iterable, Sequence, Set
 
 try:
-    import tomllib  # Will not be available below 3.11. Need to pip install tomli.
-except ModuleNotFoundError:
-    import tomli as tomllib
-
-try:
     distribution('volttron-core')
-    from argparse import Namespace
-    from contextlib import redirect_stdout
-    from io import StringIO
-    from volttron.client.commands.install_parser import install_lib_vctl
     from volttron.client.known_identities import PLATFORM_DRIVER
     from volttron.client.logs import setup_logging
     from volttron.client.messaging.health import STATUS_BAD, STATUS_GOOD, Status
@@ -62,7 +51,6 @@ try:
     from volttron.utils.jsonrpc import RemoteError
     from volttron.utils.scheduling import periodic
 except PackageNotFoundError:
-    from importlib.metadata import requires
     from volttron.platform.agent.known_identities import PLATFORM_DRIVER
     from volttron.platform.messaging.health import STATUS_BAD, STATUS_GOOD, Status
     from volttron.platform.messaging.utils import normtopic
@@ -924,50 +912,6 @@ class PlatformDriverAgent(Agent):
         return self._remove_equipment(node_topic, None, None, leave_disconnected)
 
     @RPC.export
-    def add_interface(self, interface_name: str, force: bool = False, pre_release: bool = False) -> bool:
-        # TODO: vdrv might want to get the absolute path before calling this, if it is a path.
-        interface_path = Path(interface_name)
-        if interface_path.is_dir():
-            with open(interface_path / 'pyproject.toml', 'rb') as f:
-                ppt = tomllib.load(f)
-            package_name, install_path = ppt['tool']['poetry']['name'], str(interface_path)
-        elif interface_path.is_file() and interface_path.suffix == ".whl":
-            package_name, install_path = str(interface_path.stem).split('-')[0], str(interface_path)
-        else:  # Use package name to get it from PyPI.
-            package_name = install_path = self._interface_package_from_short_name(interface_name)
-        try:
-            distribution('volttron-core')
-            from functools import partial
-            # TODO: This method should probably be moved at least mostly into vctl,
-            #  and it should call the control service directly.
-            #  Otherwise, this may try to package a directory which is on the client here on the server.
-            class Conn:
-                call = partial(self.vip.rpc.call, 'platform.control')
-            arguments = Namespace(connection=Conn(), install_path=install_path,
-                                  force=force, pre_release=pre_release)
-            try:
-                with redirect_stdout(st_out := StringIO()):
-                    install_lib_vctl(arguments)
-                success = True if st_out.getvalue().startswith('Installed') else False
-            except ValueError as e:
-                _log.warning(f'Failed to install interface "{interface_name}": {e}')
-                success = False
-        except PackageNotFoundError:  # Monolithic does not have install-lib. Handle this manually.
-            try:
-                subprocess.run(['pip', 'install', '--no-deps', str(install_path)],
-                               check=True, capture_output=True)
-                exclude_packages = ['python', 'volttron-core', 'volttron-lib-base-driver']
-                if deps := [d for d in requires(package_name) if d.split(' ')[0] not in exclude_packages]:
-                    subprocess.run((['pip', 'install', *deps]), check=True, capture_output=True)
-                success = True
-            except subprocess.CalledProcessError as e:
-                _log.warning(f'Failed to install interface "{interface_name}": {e.stderr}')
-                success = False
-        if success:
-            _log.info(f'Successfully installed {interface_name} driver interface.')
-        return success
-
-    @RPC.export
     def list_interfaces(self) -> list[str]:
         """Return list of all installed driver interfaces."""
         try:
@@ -975,18 +919,6 @@ class PlatformDriverAgent(Agent):
             return [i.name for i in iter_modules(interfaces.__path__)]
         except ImportError:
             return []
-
-    @RPC.export
-    def remove_interface(self, interface_name: str) -> bool:
-        interface_package = self._interface_package_from_short_name(interface_name)
-        try:
-            distribution('volttron-core')
-            subprocess.run(['poetry', '--directory', 'remove', interface_package], capture_output=True)
-        except PackageNotFoundError:
-            subprocess.run([sys.executable, '-m', 'pip', 'uninstall', interface_package, '--no-input'],
-                           capture_output=True)
-        sp_result = subprocess.run([sys.executable, '-m', 'pip', 'show', interface_package], capture_output=True)
-        return True if sp_result.returncode else False
 
     @RPC.export
     def list_topics(self, topic: str, regex: str = None,
@@ -1769,13 +1701,6 @@ class PlatformDriverAgent(Agent):
         }
         self.vip.pubsub.publish('pubsub', RESERVATION_RESULT_TOPIC, headers=headers, message=results)
         return results
-
-    @staticmethod
-    def _interface_package_from_short_name(interface_name):
-        if interface_name.startswith('volttron-lib-') and interface_name.endswith('-driver'):
-            return interface_name
-        else:
-            return f'volttron-lib-{interface_name}-driver'
 
     def _push_result_topic_pair(self, prefix: str, point: str, headers: dict, value: Any):
         topic = normtopic('/'.join([prefix, point]))

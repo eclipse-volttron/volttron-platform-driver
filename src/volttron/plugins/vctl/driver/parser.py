@@ -13,12 +13,19 @@ import argparse
 import json
 import logging
 import os
+import re
+import subprocess
 import sys
 import time
 
+from contextlib import contextmanager
+from pathlib import Path
 from pprint import pprint
 
 PEER = 'platform.driver'
+CONTROL = 'platform.control'
+# Requirements of an interface library that the platform already provides: not installed again on Monolithic.
+PROVIDED = ('python', 'volttron', 'volttron-core', 'volttron-lib-base-driver')
 _log = logging.getLogger(os.path.basename(sys.argv[0]) if __name__ == "__main__" else __name__)
 _standalone_connection = None
 
@@ -212,8 +219,66 @@ def driver_node_remove(opts):
     return _require_driver(opts).call('remove_node', topic=opts.topic)
 
 
+def interface_package(name: str) -> str:
+    """The distribution of a driver interface given by short name (``modbus`` is ``volttron-lib-modbus-driver``) or by
+    its full distribution name."""
+    return name if name.startswith('volttron-lib-') and name.endswith('-driver') else f'volttron-lib-{name}-driver'
+
+
+def interface_source(name: str) -> tuple[str, str]:
+    """``(distribution, what to install)`` for a project directory, a wheel, or a short or full distribution name."""
+    path = Path(name)
+    if path.is_dir():
+        try:
+            import tomllib
+        except ImportError:                                     # Python 3.10
+            import tomli as tomllib
+        project = tomllib.loads((path / 'pyproject.toml').read_text())
+        distribution = project.get('project', {}).get('name') or project['tool']['poetry']['name']
+        return distribution, str(path.resolve())
+    if path.is_file() and path.suffix == '.whl':
+        return path.name.split('-')[0].replace('_', '-'), str(path.resolve())
+    distribution = interface_package(name)
+    return distribution, distribution
+
+
+@contextmanager
+def _control(opts):
+    """The control connection, addressed to the control service for the duration (it is otherwise the driver's)."""
+    conn = connection(opts)
+    previous, conn.peer = conn.peer, CONTROL
+    try:
+        yield conn
+    finally:
+        conn.peer = previous
+
+
+def _pip(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, '-m', 'pip', *args], check=True, capture_output=True, text=True)
+
+
 def driver_interface_install(opts):
-    return _require_driver(opts).call('add_interface', interface_name=opts.name)
+    """Install an interface library into the platform's environment. On modular, through the control service, as
+    ``vctl install-lib`` does: a directory is built into a wheel here, where the command runs. On Monolithic, with pip
+    in this environment, which is the platform's (vdrv is installed into it)."""
+    distribution, source = interface_source(opts.name)
+    try:
+        if _modular():
+            from volttron.client.commands.install_parser import install_lib_vctl
+            with _control(opts) as conn:
+                install_lib_vctl(argparse.Namespace(connection=conn, install_path=source, force=opts.force,
+                                                    pre_release=opts.pre_release))
+        else:
+            _pip('install', '--no-deps', *(['--force-reinstall'] if opts.force else []),
+                 *(['--pre'] if opts.pre_release else []), source)
+            from importlib.metadata import requires
+            names = lambda r: re.match(r'[A-Za-z0-9._-]+', r)[0].lower().replace('_', '-')      # noqa: E731
+            if deps := [r for r in (requires(distribution) or []) if 'extra ==' not in r and names(r) not in PROVIDED]:
+                _pip('install', *deps)
+    except (ValueError, subprocess.CalledProcessError) as e:
+        sys.stderr.write(f'Failed to install driver interface {opts.name}: {getattr(e, "stderr", None) or e}\n')
+        return False
+    return True
 
 
 def driver_interface_list(opts):
@@ -221,7 +286,19 @@ def driver_interface_list(opts):
 
 
 def driver_interface_remove(opts):
-    return _require_driver(opts).call('remove_interface', interface_name=opts.name)
+    """Remove an interface library from the platform's environment: through the control service on modular (``vctl
+    remove-lib``), with pip on Monolithic."""
+    distribution = interface_package(opts.name)
+    try:
+        if _modular():
+            with _control(opts) as conn:
+                conn.call('remove_library', distribution)
+        else:
+            _pip('uninstall', '-y', distribution)
+    except subprocess.CalledProcessError as e:
+        sys.stderr.write(f'Failed to remove driver interface {opts.name}: {e.stderr}\n')
+        return False
+    return True
 
 
 def driver_list_topics(opts):
@@ -302,10 +379,14 @@ def build_driver_commands(subparsers, add_parser, print_results: bool):
     interface = add_parser('interface', help='Add and remove interfaces.')
     iface_subs = interface.add_subparsers(title='subcommands', metavar='', dest='interface_command')
     p = iface_subs.add_parser('install', help='Install a new driver interface.')
-    p.add_argument('name', help='Name of the driver interface to install.'); p.set_defaults(func=wrap(driver_interface_install))
+    p.add_argument('name', help='The interface: a short name (modbus), a distribution name, a project directory or a wheel.')
+    p.add_argument('--force', action='store_true', help='Reinstall the interface if it is already installed.')
+    p.add_argument('--pre-release', action='store_true', help='Allow pre-release versions.')
+    p.set_defaults(func=wrap(driver_interface_install))
     p = iface_subs.add_parser('list', help='List installed driver interfaces.'); p.set_defaults(func=wrap(driver_interface_list))
     p = iface_subs.add_parser('remove', help='Remove an interface from the driver.')
-    p.add_argument('name', help='Name of the driver interface to uninstall.'); p.set_defaults(func=wrap(driver_interface_remove))
+    p.add_argument('name', help='The interface: a short name (modbus) or a distribution name.')
+    p.set_defaults(func=wrap(driver_interface_remove))
 
     p = add_parser('list', help='List configured equipment topics.')
     p.add_argument('topic', nargs='?', default='devices', help='Topic or pattern to select equipment (default devices).').completer = topic_completer

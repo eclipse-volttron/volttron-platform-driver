@@ -65,6 +65,7 @@ except PackageNotFoundError:
     from volttron.platform.scheduling import periodic
 
 from volttron.driver.base.config import DataSource
+from volttron.driver.base.interface_discovery import refresh_interfaces
 
 from .config import PlatformDriverConfig
 from .constants import *
@@ -913,7 +914,8 @@ class PlatformDriverAgent(Agent):
 
     @RPC.export
     def list_interfaces(self) -> list[str]:
-        """Return list of all installed driver interfaces."""
+        """Return list of all installed driver interfaces, including any installed since the driver started."""
+        refresh_interfaces()
         try:
             from volttron.driver import interfaces
             return [i.name for i in iter_modules(interfaces.__path__)]

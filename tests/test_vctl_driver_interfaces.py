@@ -112,3 +112,12 @@ def test_the_agent_no_longer_installs_interfaces():
     from platform_driver.agent import PlatformDriverAgent
     assert not hasattr(PlatformDriverAgent, 'add_interface') and not hasattr(PlatformDriverAgent, 'remove_interface')
     assert hasattr(PlatformDriverAgent, 'list_interfaces')
+
+
+def test_list_interfaces_finds_interfaces_installed_since_start_up(monkeypatch):
+    """The agent refreshes before listing, so an interface installed while it runs is listed (base-driver #39)."""
+    from platform_driver import agent
+    calls = []
+    monkeypatch.setattr(agent, 'refresh_interfaces', lambda: calls.append(True) or [])
+    assert isinstance(agent.PlatformDriverAgent.list_interfaces(None), list)
+    assert calls == [True]

@@ -108,6 +108,24 @@ def test_monolithic_remove_uses_pip(monkeypatch):
     assert runs == [('uninstall', '-y', 'volttron-lib-modbus-driver')]
 
 
+def test_monolithic_pip_is_refused_outside_the_platforms_environment(monkeypatch, capsys):
+    """A vdrv installed in an environment without VOLTTRON must not install there and report success."""
+    monkeypatch.setattr(parser, '_modular', lambda: False)
+    monkeypatch.setattr(parser, '_monolithic_environment', lambda: False)
+    monkeypatch.setattr(parser.subprocess, 'run', lambda *a, **k: pytest.fail('pip ran outside the platform'))
+    assert parser.driver_interface_install(opts('modbus')) is False
+    assert parser.driver_interface_remove(opts('modbus')) is False
+    assert "no VOLTTRON platform installed" in capsys.readouterr().err
+
+
+def test_monolithic_pip_runs_on_this_interpreter_in_the_platforms_environment(monkeypatch):
+    monkeypatch.setattr(parser, '_monolithic_environment', lambda: True)
+    runs = []
+    monkeypatch.setattr(parser.subprocess, 'run', lambda cmd, **k: runs.append(cmd))
+    parser._pip('uninstall', '-y', 'volttron-lib-modbus-driver')
+    assert runs == [[sys.executable, '-m', 'pip', 'uninstall', '-y', 'volttron-lib-modbus-driver']]
+
+
 def test_the_agent_no_longer_installs_interfaces():
     from platform_driver.agent import PlatformDriverAgent
     assert not hasattr(PlatformDriverAgent, 'add_interface') and not hasattr(PlatformDriverAgent, 'remove_interface')

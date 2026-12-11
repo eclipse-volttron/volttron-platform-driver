@@ -253,7 +253,22 @@ def _control(opts):
         conn.peer = previous
 
 
+def _monolithic_environment() -> bool:
+    """Whether this interpreter's environment holds Monolithic VOLTTRON (the ``volttron`` distribution)."""
+    from importlib.metadata import PackageNotFoundError, distribution
+    try:
+        distribution('volttron')
+        return True
+    except PackageNotFoundError:
+        return False
+
+
 def _pip(*args: str) -> subprocess.CompletedProcess:
+    """pip on Monolithic, in this environment. Refused unless this environment is the platform's: a vdrv installed
+    anywhere else would change an environment the platform does not run in, and report success."""
+    if not _monolithic_environment():
+        raise ValueError(f'this vdrv runs in {sys.prefix}, which has no VOLTTRON platform installed; run the vdrv '
+                         'installed in the platform\'s environment')
     return subprocess.run([sys.executable, '-m', 'pip', *args], check=True, capture_output=True, text=True)
 
 
@@ -295,8 +310,8 @@ def driver_interface_remove(opts):
                 conn.call('remove_library', distribution)
         else:
             _pip('uninstall', '-y', distribution)
-    except subprocess.CalledProcessError as e:
-        sys.stderr.write(f'Failed to remove driver interface {opts.name}: {e.stderr}\n')
+    except (ValueError, subprocess.CalledProcessError) as e:
+        sys.stderr.write(f'Failed to remove driver interface {opts.name}: {getattr(e, "stderr", None) or e}\n')
         return False
     return True
 

@@ -29,6 +29,19 @@ CONTROL = 'platform.control'
 PROVIDED = ('python', 'volttron', 'volttron-core', 'volttron-lib-base-driver')
 # Every driver interface depends on the base driver: the check that something is an interface (#93).
 BASE_DRIVER = 'volttron-lib-base-driver'
+
+# Exit statuses, as vctl's own commands use them: 10 when the command is refused here (the platform or the driver is
+# not running, a bad argument, a package that is not an interface), 20 when the driver or the platform reports a
+# failure (a remote error, a point error, a failed install).
+REFUSED, FAILED = 10, 20
+
+
+class CommandError(Exception):
+    """A driver command that did not succeed: the message goes to stderr and ``code`` is the exit status."""
+
+    def __init__(self, message: str, code: int = FAILED):
+        super().__init__(message)
+        self.code = code
 _log = logging.getLogger(os.path.basename(sys.argv[0]) if __name__ == "__main__" else __name__)
 _standalone_connection = None
 
@@ -51,14 +64,18 @@ def connection(opts=None):
         existing.peer = PEER
         return existing
     if _standalone_connection is None:
-        if _modular():
-            from volttron.client.commands.connection import ControlConnection
-            from volttron.utils import ClientContext as cc
-            _standalone_connection = ControlConnection(cc.get_address(), peer=PEER)
-        else:                                                   # classic platform
-            from volttron.platform import get_address
-            from volttron.platform.control.control_connection import ControlConnection
-            _standalone_connection = ControlConnection(get_address(), peer=PEER)
+        try:
+            if _modular():
+                from volttron.client.commands.connection import ControlConnection
+                from volttron.utils import ClientContext as cc
+                _standalone_connection = ControlConnection(cc.get_address(), peer=PEER)
+            else:                                               # classic platform
+                from volttron.platform import get_address
+                from volttron.platform.control.control_connection import ControlConnection
+                _standalone_connection = ControlConnection(get_address(), peer=PEER)
+        except ValueError as e:                                 # no control credentials: the platform is not running
+            raise CommandError(f'{e}. Is the platform running, and is VOLTTRON_HOME '
+                               f'({os.environ.get("VOLTTRON_HOME", "unset")}) the right home?', REFUSED) from e
     return _standalone_connection
 
 
@@ -73,7 +90,7 @@ def _parse_json_config(stream):
 def _require_driver(opts):
     conn = connection(opts)
     if PEER not in conn.server.vip.peerlist().get(timeout=10):
-        sys.exit('Platform Driver Agent must be running to use driver subcommands.')    # message to stderr, exit status 1
+        raise CommandError('Platform Driver Agent must be running to use driver subcommands.', REFUSED)
     return conn
 
 
@@ -204,17 +221,27 @@ class _HealthText:
         return text if len(text) <= width else text[:width - 3] + '...'
 
 
+def _json_argument(text: str, what: str):
+    try:
+        return _parse_json_config(text)
+    except ValueError as e:
+        raise CommandError(f'{what} is not valid JSON: {e}', REFUSED) from e
+
+
 def driver_call(opts):
-    kwargs = _parse_json_config(opts.kwargs) if opts.kwargs else {}
+    kwargs = _json_argument(opts.kwargs, '--kwargs') if opts.kwargs else {}
     return _require_driver(opts).call('call', opts.method, topic=opts.topic, regex=opts.regex, **kwargs)
 
 
 def driver_node_add(opts):
     if not opts.config and opts.config_path:
-        with open(opts.config_path) as f:
-            config = _parse_json_config(f)
+        try:
+            text = Path(opts.config_path).read_text()
+        except OSError as e:
+            raise CommandError(f'cannot read --config-path {opts.config_path}: {e.strerror or e}', REFUSED) from e
+        config = _json_argument(text, f'--config-path {opts.config_path}')
     else:
-        config = opts.config
+        config = _json_argument(opts.config, '--config') if isinstance(opts.config, str) else opts.config
     return _require_driver(opts).call('add_node', node_topic=opts.node_topic, config=config, update_schedule=opts.update_schedule)
 
 
@@ -295,8 +322,9 @@ def is_interface(requirements) -> bool:
     return BASE_DRIVER in _requirement_names(requirements)
 
 
-def _not_an_interface(name: str) -> ValueError:
-    return ValueError(f'{name} does not depend on {BASE_DRIVER}, so it is not a driver interface; nothing was installed')
+def _not_an_interface(name: str) -> CommandError:
+    return CommandError(f'{name} does not depend on {BASE_DRIVER}, so it is not a driver interface; nothing was '
+                        'installed', REFUSED)
 
 
 def _installed_requirements(distribution: str) -> list[str] | None:
@@ -324,8 +352,8 @@ def _pip(*args: str) -> subprocess.CompletedProcess:
     """pip on Monolithic, in this environment. Refused unless this environment is the platform's: a vdrv installed
     anywhere else would change an environment the platform does not run in, and report success."""
     if not _monolithic_environment():
-        raise ValueError(f'this vdrv runs in {sys.prefix}, which has no VOLTTRON platform installed; run the vdrv '
-                         'installed in the platform\'s environment')
+        raise CommandError(f'this vdrv runs in {sys.prefix}, which has no VOLTTRON platform installed; run the vdrv '
+                           'installed in the platform\'s environment', REFUSED)
     return subprocess.run([sys.executable, '-m', 'pip', *args], check=True, capture_output=True, text=True)
 
 
@@ -356,10 +384,12 @@ def driver_interface_install(opts):
             deps = [r for r in requirements if 'extra ==' not in r and not _requirement_names([r]) & set(PROVIDED)]
             if deps:
                 _pip('install', *deps)
-    except (ValueError, subprocess.CalledProcessError) as e:
-        sys.stderr.write(f'Failed to install driver interface {opts.name}: {getattr(e, "stderr", None) or e}\n')
-        return False
-    return True
+    except CommandError:
+        raise
+    except (subprocess.CalledProcessError, ValueError) as e:   # pip, or the platform's install, failed
+        raise CommandError(f'Failed to install driver interface {opts.name}: {getattr(e, "stderr", None) or e}',
+                           FAILED) from e
+    return f'Installed driver interface {distribution}'
 
 
 def driver_interface_list(opts):
@@ -376,10 +406,12 @@ def driver_interface_remove(opts):
                 conn.call('remove_library', distribution)
         else:
             _pip('uninstall', '-y', distribution)
-    except (ValueError, subprocess.CalledProcessError) as e:
-        sys.stderr.write(f'Failed to remove driver interface {opts.name}: {getattr(e, "stderr", None) or e}\n')
-        return False
-    return True
+    except CommandError:
+        raise
+    except (subprocess.CalledProcessError, ValueError) as e:
+        raise CommandError(f'Failed to remove driver interface {opts.name}: {getattr(e, "stderr", None) or e}',
+                           FAILED) from e
+    return f'Removed driver interface {distribution}'
 
 
 def driver_list_topics(opts):
@@ -394,11 +426,49 @@ def topic_completer(prefix, parsed_args=None, **kwargs):
 
 
 # ---------------------------------------------------------------- the parser, shared by vctl and vdrv
-def _printing(func):
+def _point_errors(result) -> bool:
+    """Whether a result reports failures: the errors of a ``(results, errors)`` pair (get, set), an errors dict
+    (revert), or False (node add and remove)."""
+    if result is False:
+        return True
+    if isinstance(result, (list, tuple)) and len(result) == 2 and isinstance(result[1], dict):
+        return bool(result[1])
+    return False
+
+
+def _is_remote_error(e: BaseException) -> bool:
+    # RemoteError is volttron.client.vip...RemoteError on modular and volttron.platform.jsonrpc's on Monolithic.
+    return type(e).__name__ == 'RemoteError'
+
+
+def _command(func, status=None):
+    """Run a command: print its result, and return the exit status (0, REFUSED or FAILED) as vctl's commands do.
+    ``status(result)`` says whether a result reports a failure; by default nothing does."""
     def run(opts):
-        pprint(func(opts))
+        name = ' '.join(n for n in (getattr(opts, 'driver_command', None), getattr(opts, 'node_command', None),
+                                    getattr(opts, 'interface_command', None)) if n)
+        try:
+            result = func(opts)
+        except CommandError as e:
+            sys.stderr.write(f'driver {name}: error: {e}\n')
+            return e.code
+        except Exception as e:
+            if not _is_remote_error(e):
+                raise
+            sys.stderr.write(f'driver {name}: error: {getattr(e, "message", None) or e}\n')
+            return FAILED
+        if result is not None:
+            pprint(result)
+        if status is not None and status(result):
+            sys.stderr.write(f'driver {name}: error: the driver reported errors (above)\n')
+            return FAILED
+        return 0
     run.__name__ = func.__name__
     return run
+
+
+def _revert_errors(result) -> bool:
+    return isinstance(result, dict) and bool(result)
 
 
 def _selection(parser, topic_help='Topic or pattern to select equipment.'):
@@ -407,19 +477,18 @@ def _selection(parser, topic_help='Topic or pattern to select equipment.'):
     parser.add_argument('--tag', help='Tagging expression to select equipment.')    # no -t: vctl uses it for --timeout
 
 
-def build_driver_commands(subparsers, add_parser, print_results: bool):
+def build_driver_commands(subparsers, add_parser):
     """Add the driver subcommands to ``subparsers`` through ``add_parser(name, help=...)`` (vctl's registering
-    function, or ``subparsers.add_parser`` for vdrv). With ``print_results`` each command prints its result, as vctl
-    expects of a command function; vdrv prints the returned value itself."""
-    wrap = _printing if print_results else (lambda f: f)
+    function, or ``subparsers.add_parser`` for vdrv). Each command prints its result and returns its exit status."""
+    wrap = _command
     bool_opt = argparse.BooleanOptionalAction
 
-    p = add_parser('get', help='Query data from equipment.'); _selection(p); p.set_defaults(func=wrap(driver_get))
+    p = add_parser('get', help='Query data from equipment.'); _selection(p); p.set_defaults(func=wrap(driver_get, _point_errors))
     p = add_parser('set', help='Set data on equipment.'); _selection(p)
     p.add_argument('value', help='Value to which to set the selected points.')
     p.add_argument('--confirm-values', action='store_true', help='Query points after setting to confirm the value was set.')
     p.add_argument('--map-points', action='store_true', help='Take value to be a dictionary of {point: value} mappings.')
-    p.set_defaults(func=wrap(driver_set))
+    p.set_defaults(func=wrap(driver_set, _point_errors))
     p = add_parser('last', help='Query last known values and/or the corresponding datetime of points on equipment.'); _selection(p)
     p.add_argument('-v', '--value', action=bool_opt, default=True, help='Return the value.')
     p.add_argument('-u', '--updated', action=bool_opt, default=True, help='Return the datetime of the last known value.')
@@ -438,7 +507,7 @@ def build_driver_commands(subparsers, add_parser, print_results: bool):
     p.set_defaults(func=wrap(driver_call))
     p = add_parser('revert', help='Reset any commands set on equipment.'); _selection(p)
     p.add_argument('-c', '--confirm-values', action='store_true', help='Query points after reversion to confirm values were reset.')
-    p.set_defaults(func=wrap(driver_revert))
+    p.set_defaults(func=wrap(driver_revert, _revert_errors))
     for name, func, text in (('start', driver_start, 'Start polling for a given topic.'), ('stop', driver_stop, 'Stop polling for a given topic.'),
                              ('enable', driver_enable, 'Set polling to start automatically for topic.'),
                              ('disable', driver_disable, 'Set polling not to start automatically for topic.'),
@@ -452,10 +521,10 @@ def build_driver_commands(subparsers, add_parser, print_results: bool):
     p.add_argument('-c', '--config', help='Configuration (JSON) for the new equipment node.')
     p.add_argument('-p', '--config-path', help='Path of a configuration file for the new equipment node.')
     p.add_argument('-u', '--update-schedule', action=bool_opt, default=True, help='Run the Poll Scheduler after adding the node.')
-    p.set_defaults(func=wrap(driver_node_add))
+    p.set_defaults(func=wrap(driver_node_add, _point_errors))
     p = node_subs.add_parser('remove', help='Remove a node from the Equipment Tree.')
     p.add_argument('topic', help='Topic of the equipment node to remove.')           # was added to the "add" parser by mistake
-    p.set_defaults(func=wrap(driver_node_remove))
+    p.set_defaults(func=wrap(driver_node_remove, _point_errors))
 
     interface = add_parser('interface', help='Add and remove interfaces.')
     iface_subs = interface.add_subparsers(title='subcommands', metavar='', dest='interface_command')
@@ -498,7 +567,7 @@ if vctl_subparser is not None:
             # required: a bare "vctl driver" errors with the usage instead of needing a parent default, which argparse
             # would apply over the subcommand's func (set_defaults of a parent wins over the subparser's).
             subs = driver.add_subparsers(title='subcommands', metavar='', dest='driver_command', required=True)
-            build_driver_commands(subs, lambda name, **kw: ctx.register_subcommand(subs, name, **kw), print_results=True)
+            build_driver_commands(subs, lambda name, **kw: ctx.register_subcommand(subs, name, **kw))
 
 
 # ---------------------------------------------------------------- vdrv
@@ -507,7 +576,7 @@ def main(argv=None):
     subparsers = parser.add_subparsers(dest='command')
     driver = subparsers.add_parser('driver', help='Driver commands')
     driver_subs = driver.add_subparsers(title='subcommands', metavar='', dest='driver_command', required=True)
-    build_driver_commands(driver_subs, driver_subs.add_parser, print_results=False)
+    build_driver_commands(driver_subs, driver_subs.add_parser)
     try:
         import argcomplete
         argcomplete.autocomplete(parser)
@@ -517,12 +586,7 @@ def main(argv=None):
     if not hasattr(opts, 'func'):
         parser.print_help()
         return 0
-    try:
-        pprint(opts.func(opts))
-    except ValueError as e:                 # no control credentials: the platform is not running in this VOLTTRON_HOME
-        sys.stderr.write(f'{e}\nIs the platform running, and is VOLTTRON_HOME ({os.environ.get("VOLTTRON_HOME", "unset")}) the right home?\n')
-        return 1
-    return 0
+    return opts.func(opts)
 
 
 if __name__ == '__main__':

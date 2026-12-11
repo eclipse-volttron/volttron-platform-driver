@@ -47,6 +47,6 @@ def test_health_json_on_either_side_of_the_command(args):
     parser.add_argument("--json", action="store_true", default=False)
     driver = parser.add_subparsers(dest="command").add_parser("driver")
     subs = driver.add_subparsers(dest="driver_command", required=True)
-    build_driver_commands(subs, lambda name, **kw: subs.add_parser(name, **kw), print_results=True)
+    build_driver_commands(subs, lambda name, **kw: subs.add_parser(name, **kw))
     assert parser.parse_args(args).json is True
     assert parser.parse_args(["driver", "health"]).json is False

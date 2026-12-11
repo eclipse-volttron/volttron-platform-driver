@@ -25,62 +25,54 @@
 import gevent
 import logging
 import re
-import subprocess
 import sys
 
 from collections import defaultdict
 from datetime import datetime
 from gevent.event import Event
 from importlib.metadata import distribution, PackageNotFoundError
-from pathlib import Path
 from pkgutil import iter_modules
 from pydantic import ValidationError
 from typing import Any, Iterable, Sequence, Set
 
 try:
-    import tomllib  # Will not be available below 3.11. Need to pip install tomli.
-except ModuleNotFoundError:
-    import tomli as tomllib
-
-try:
     distribution('volttron-core')
-    from argparse import Namespace
-    from contextlib import redirect_stdout
-    from io import StringIO
-    from volttron.client.commands.install_parser import install_lib_vctl
     from volttron.client.known_identities import PLATFORM_DRIVER
     from volttron.client.logs import setup_logging
-    from volttron.client.messaging.health import STATUS_BAD
+    from volttron.client.messaging.health import STATUS_BAD, STATUS_GOOD, Status
     from volttron.client.messaging.utils import normtopic
     from volttron.client.vip.agent import Agent, Core
     from volttron.client.vip.agent.subsystems.rpc import RPC
     from volttron.driver.base.driver import BaseInterface, DriverAgent
     from volttron.driver.base.driver_locks import configure_publish_lock, setup_socket_lock
-    from volttron.driver.base.config import DeviceConfig, EquipmentConfig, PointConfig, RemoteConfig
+    from volttron.driver.base.config import DeviceConfig, EquipmentConfig, PointConfig, RemoteConfig, accepted_columns
     from volttron.driver.base.utils import publication_headers, publish_wrapper
     from volttron.utils import format_timestamp, get_aware_utc_now, load_config, vip_main
     from volttron.utils.jsonrpc import RemoteError
     from volttron.utils.scheduling import periodic
 except PackageNotFoundError:
-    from importlib.metadata import requires
     from volttron.platform.agent.known_identities import PLATFORM_DRIVER
-    from volttron.platform.messaging.health import STATUS_BAD
+    from volttron.platform.messaging.health import STATUS_BAD, STATUS_GOOD, Status
     from volttron.platform.messaging.utils import normtopic
     from volttron.platform.vip.agent import Agent, Core
     from volttron.platform.vip.agent.subsystems.rpc import RPC
     from volttron.driver.base.driver import BaseInterface, DriverAgent
     from volttron.driver.base.driver_locks import configure_publish_lock, setup_socket_lock
-    from volttron.driver.base.config import DeviceConfig, EquipmentConfig, PointConfig, RemoteConfig
+    from volttron.driver.base.config import DeviceConfig, EquipmentConfig, PointConfig, RemoteConfig, accepted_columns
     from volttron.driver.base.utils import publication_headers, publish_wrapper
     from volttron.platform.agent.utils import format_timestamp, get_aware_utc_now, load_config, setup_logging, vip_main
     from volttron.platform.jsonrpc import RemoteError
     from volttron.platform.scheduling import periodic
 
+from volttron.driver.base.config import DataSource
+from volttron.driver.base.interface_discovery import refresh_interfaces
+
 from .config import PlatformDriverConfig
 from .constants import *
 from .equipment import DeviceNode, EquipmentNode, EquipmentTree, PointNode
 from .overrides import OverrideManager
-from .poll_scheduler import PollScheduler
+from .poll_scheduler import PollSet, PollSetRegistry, create_poll_schedulers
+from .served_state import ServedStateStore
 from .reservations import ReservationManager
 from .scalability_testing import ScalabilityTester
 
@@ -104,10 +96,14 @@ class PlatformDriverAgent(Agent):
         self.heartbeat_greenlet = None
         self.override_manager = None  # TODO: Should this initialize object here and call a load method on config?
         self.poll_schedulers = {}
+        self.poll_registry: PollSetRegistry | None = None
+        self._unscheduled_groups: dict[str, str] = {}    # group -> why its last schedule() failed (E6)
         self.publishers = {}
         self.reservation_manager = None  # TODO: Should this use a default reservation manager?
         self.scalability_test = None
+        self.served_state = ServedStateStore(self, self.config.served_state_flush_interval)
         self._stop_agent = Event()
+        self._failing_remotes: dict[str, str] = {}      # remote id -> last error, for the agent's health context
 
         self.vip.config.set_default("config", self.config.model_dump())
         self.vip.config.subscribe(self.configure_main, actions=['NEW', 'UPDATE', 'DELETE'], pattern='config')
@@ -123,6 +119,7 @@ class PlatformDriverAgent(Agent):
     def _on_stop(self, _, **__):
         # TODO: Integrate this with greenlets other than heartbeat.
         self._stop_agent.set()
+        self.served_state.flush()
 
     def _load_agent_config(self, config: dict) -> PlatformDriverConfig:
         try:
@@ -179,6 +176,7 @@ class PlatformDriverAgent(Agent):
             self.config = new_config
         if self.override_manager is None:
             self.override_manager = OverrideManager(self)
+        self.served_state.flush_interval = self.config.served_state_flush_interval
 
         # Set up Reservation Manager:
         if self.reservation_manager is None:
@@ -215,10 +213,17 @@ class PlatformDriverAgent(Agent):
                 equipment_config = self.vip.config.get(c)
                 self._configure_new_equipment(c, 'NEW', equipment_config, schedule_now=False)
 
-        # Schedule Polling
-        self.poll_schedulers = PollScheduler.setup(self.equipment_tree, self.config.groups)
+        # Schedule Polling: a fresh registry over the (re)loaded tree replaces every pending poll.
         for poll_scheduler in self.poll_schedulers.values():
-            poll_scheduler.schedule()
+            poll_scheduler.cancel()
+        self.poll_registry = PollSetRegistry(self.equipment_tree)
+        groups = self.poll_registry.build()
+        self.poll_schedulers = create_poll_schedulers(self.equipment_tree, self.poll_registry, self.config.groups, groups,
+                                                      self.config.group_offset_interval)
+        for group, poll_scheduler in self.poll_schedulers.items():
+            self._schedule_group(group, poll_scheduler)
+        self._poll_once(self.equipment_tree.points())
+        self._publish_static(self.equipment_tree.points())
 
         # Set up All Publishes:
         self._start_all_publishes()
@@ -240,6 +245,10 @@ class PlatformDriverAgent(Agent):
             point_configs = []
             # Set up any point nodes which are children of this device.
             for reg in registry_config:
+                # A comment row: its first cell starts with '#', as modbus_tk register maps allowed.
+                first = next(iter(reg.values()), None) if isinstance(reg, dict) and reg else None
+                if isinstance(first, str) and first.lstrip().startswith('#'):
+                    continue
                 # If there are fields in device config for all registries, add them where they are not overridden:
                 for k, v in dev_config.equipment_specific_fields.items():
                     if not reg.get(k):
@@ -266,9 +275,12 @@ class PlatformDriverAgent(Agent):
                 # Received new device node.
                 remote = self._get_or_create_remote(equipment_name, remote_config, dev_config.allow_duplicate_remotes)
                 registry_configs = remote.interface.prepare_registry_config(registry_configs, remote_config)
-                validated_reg_configs = (remote.interface.REGISTER_CONFIG_CLASS(**r) for r in registry_configs)
+                self._warn_unknown_columns(equipment_name, remote.interface, registry_configs)
+                validated_reg_configs = self._validate_rows(equipment_name, remote.interface, registry_configs)
                 device_node = self.equipment_tree.add_device(device_topic=equipment_name, dev_config=dev_config,
                                                              remote=remote, registry_configs=validated_reg_configs)
+                # Served values saved by an earlier run go into the tree first, so the registration carries them.
+                self.served_state.load_into(device_node)
                 remote.add_equipment(device_node)
             else: # Received new or updated segment node.
                 equipment_config = EquipmentConfig(**contents)
@@ -281,6 +293,31 @@ class PlatformDriverAgent(Agent):
         except ValueError as e:
             _log.warning(f'Skipping configuration of equipment: {equipment_name} after encountering error --- {e}')
             return False
+
+    @staticmethod
+    def _warn_unknown_columns(equipment_name: str, interface, rows: list[dict]):
+        """Registry columns the interface does not define are dropped silently by validation; say so once per device,
+        with the interface's hint for legacy columns (modbus_tk's Precision, say) where it has one."""
+        accepted = accepted_columns(interface.REGISTER_CONFIG_CLASS)
+        hints = {k.lower(): v for k, v in (getattr(interface, 'LEGACY_COLUMN_HINTS', None) or {}).items()}
+        unknown = sorted({column for row in rows if isinstance(row, dict) for column in row} - accepted)
+        if unknown:
+            notes = [f'{column} ({hints[column.lower()]})' if column.lower() in hints else column for column in unknown]
+            _log.warning(f'{equipment_name}: registry columns not used by the {interface.__class__.__name__} interface:'
+                         f' {", ".join(notes)}.')
+
+    @staticmethod
+    def _validate_rows(equipment_name: str, interface, rows: list[dict]) -> list[PointConfig]:
+        """Validate the rows as the interface's point configuration; a row that fails is logged and dropped so the
+        rest of the device still configures."""
+        validated = []
+        for row in rows:
+            try:
+                validated.append(interface.REGISTER_CONFIG_CLASS(**row))
+            except (ValidationError, ValueError, TypeError) as e:
+                name = row.get('Volttron Point Name') or row.get('volttron_point_name') or row if isinstance(row, dict) else row
+                _log.error(f'{equipment_name}: registry row {name!r} is not configured: {e}')
+        return validated
 
     def _get_or_create_remote(self, equipment_name: str, remote_config: RemoteConfig, allow_duplicate_remotes: bool,
                               is_update: bool = False):
@@ -295,6 +332,7 @@ class PlatformDriverAgent(Agent):
         if not remote:
             remote = DriverAgent(remote_config, self.core, self.equipment_tree, self.scalability_test,
                                        self.config.timezone, unique_remote_id, self.vip)
+            remote.health.on_change = self._remote_health_changed
             self.equipment_tree.remotes[unique_remote_id] = remote
         elif not is_update and remote.config != remote.interface.INTERFACE_CONFIG_CLASS(**remote_config.model_dump()):
             # TODO: Can we support some settings being different between two groupings on same remote?
@@ -342,36 +380,127 @@ class PlatformDriverAgent(Agent):
             remote = None
         if remote is not None:
             registry_configs = remote.interface.prepare_registry_config(registry_configs, remote_config)
-        validated_reg_configs = [remote.interface.REGISTER_CONFIG_CLASS(**r) for r in registry_configs]
+            self._warn_unknown_columns(config_name, remote.interface, registry_configs)
+            validated_reg_configs = self._validate_rows(config_name, remote.interface, registry_configs)
+        else:
+            validated_reg_configs = [PointConfig(**r) for r in registry_configs]
+        before = {p.identifier for p in (self.equipment_tree.device_points(config_name) if dev_config
+                                         else self.equipment_tree.points(config_name))}
         is_changed = self.equipment_tree.update_equipment(config_name, dev_config, remote, validated_reg_configs)
         if is_changed:
+            if remote is not None:
+                # The interface contract: finalize_setup runs again after registers change, so an interface that
+                # declares its point table elsewhere (a protocol proxy) learns the new registers.
+                try:
+                    remote.interface.finalize_setup(initial_setup=False)
+                except BaseException as e:
+                    _log.warning(f'Exception occurred while finalizing the updated setup of {remote.unique_id}: {e}.')
+                    remote.health.note(f'setup after update failed: {e}')
             points = (self.equipment_tree.device_points(config_name) if dev_config
                       else self.equipment_tree.points(config_name))
-            self._update_polling_schedules(points)
+            removed = before - {p.identifier for p in points}
+            self._update_polling_schedules(points, self._registry().remove_many(removed))
         return is_changed
 
-    def _update_polling_schedules(self, points):
-        reschedules_required, new_groups = [], []
+    def _registry(self) -> PollSetRegistry:
+        if self.poll_registry is None or self.poll_registry.data_model is not self.equipment_tree:
+            self.poll_registry = PollSetRegistry(self.equipment_tree)
+        return self.poll_registry
+
+    def _poll_once(self, points):
+        """Read the ``POLL_ONCE`` points among ``points`` now, each remote's in one request, off the caller's greenlet."""
+        for poll_set in self._registry().one_shot(points):
+            _log.info(f'Polling {len(poll_set.points)} poll-once point(s) on {poll_set.remote.unique_id}.')
+            self.core.spawn(poll_set.remote.poll_data, poll_set)
+
+    def _poll_now(self, points):
+        """Read the given scheduled points now (their first slot may be an interval away), one request per remote."""
+        by_remote: dict = {}
         for point in points:
-            group = self.equipment_tree.get_group(point.identifier)
-            if group not in self.poll_schedulers:
-                new_groups.append(group)
-            if PollScheduler.add_to_schedule(point, self.equipment_tree):
-                reschedules_required.append(group)
+            try:
+                remote = self.equipment_tree.get_remote(point.identifier)
+            except Exception:
+                continue
+            if remote is not None:
+                by_remote.setdefault(remote, PollSet(self.equipment_tree, remote)).add(point)
+        for remote, poll_set in by_remote.items():
+            _log.info(f'Polling {len(poll_set.points)} newly scheduled point(s) on {remote.unique_id} now.')
+            self.core.spawn(remote.poll_data, poll_set)
+
+    def _publish_static(self, points):
+        """Publish the STATIC points among ``points`` once: they are never polled, so configuration is their moment."""
+        by_remote: dict = {}
+        for point in points:
+            if point.data_source is not DataSource.STATIC:
+                continue
+            try:
+                remote = self.equipment_tree.get_remote(point.identifier)
+            except Exception:
+                continue
+            if remote is not None and hasattr(remote, 'publish_static'):
+                by_remote.setdefault(remote, []).append(point)
+        for remote, static_points in by_remote.items():
+            try:
+                remote.publish_static(static_points)
+            except Exception as e:
+                _log.warning(f'Static points of {remote.unique_id} were not published: {e}')
+
+    def _update_polling_schedules(self, points, groups: set[str] | None = None):
+        """Points were added or changed: one-shot and static publication for them, the registry re-placed, and every
+        group whose structure changed re-planned (plus ``groups`` the caller already knows need it)."""
+        points = list(points)
+        self._poll_once(points)
+        self._publish_static(points)
+        changed, newly_scheduled = self._registry().update_many(points)
+        self._reschedule(changed | (groups or set()))
+        if newly_scheduled and self.config.poll_new_points_immediately:
+            self._poll_now(newly_scheduled)
+
+    def _reschedule(self, groups):
+        """Re-plan the given groups, creating schedulers for groups seen for the first time."""
+        groups = set(groups)
+        new_groups = [g for g in groups if g not in self.poll_schedulers]
         if new_groups:
-            self.poll_schedulers.update(PollScheduler.create_poll_schedulers(self.equipment_tree, self.config.groups,
-                                                                             new_groups, len(self.poll_schedulers)))
-        for updated_group in reschedules_required:
-            self.poll_schedulers[updated_group].schedule()
+            self.poll_schedulers.update(create_poll_schedulers(self.equipment_tree, self._registry(), self.config.groups,
+                                                               new_groups, self.config.group_offset_interval,
+                                                               len(self.poll_schedulers)))
+        for group in sorted(groups):
+            self._schedule_group(group, self.poll_schedulers[group])
+
+    def _schedule_group(self, group: str, poll_scheduler) -> bool:
+        """Schedule one polling group's polls. A failure is logged, leaves the other groups to proceed, and is shown in
+        the agent's health status until the group schedules again."""
+        try:
+            poll_scheduler.schedule()
+            self._unscheduled_groups.pop(group, None)
+            ok = True
+        except Exception as e:
+            _log.error(f'Polling group {group!r} could not be scheduled; its points will not be polled: {e!r}', exc_info=True)
+            self._unscheduled_groups[group] = repr(e)
+            ok = False
+        self._report_scheduling_health()
+        return ok
+
+    def _report_scheduling_health(self):
+        try:
+            if self._unscheduled_groups:
+                self.vip.health.set_status(STATUS_BAD, {'unscheduled_groups': dict(self._unscheduled_groups)})
+                return
+            current = self.vip.health.get_status()
+            context = current.get('context') if isinstance(current, dict) else getattr(current, 'context', None)
+            if isinstance(context, dict) and 'unscheduled_groups' in context:
+                self.vip.health.set_status(STATUS_GOOD, 'All polling groups are scheduled.')
+        except Exception as e:
+            _log.debug(f'Unable to report the scheduling health: {e}')
 
     def _remove_equipment(self, config_name: str, _, __, leave_disconnected=False) -> bool:
         """Callback to remove equipment configuration."""
-        poll_schedulers = []
-        for point in self.equipment_tree.points(config_name):
-            group = self.equipment_tree.get_group(point.identifier)
-            poll_schedulers.append(self.poll_schedulers.get(group))
+        groups = self._registry().remove_many(list(self.equipment_tree.points(config_name)))
+        node = self.equipment_tree.get_node(config_name)
+        if node is not None and getattr(node, 'is_device', False):
+            self.served_state.forget(config_name)
         removed_count = self.equipment_tree.remove_segment(config_name, leave_disconnected)
-        # TODO: Add reschedule_all_on_update option and reschedule all poll_schedulers when true.
+        self._reschedule(groups)
         return True if removed_count > 0 else False
 
     def _start_all_publishes(self):
@@ -381,7 +510,8 @@ class PlatformDriverAgent(Agent):
                     (self.equipment_tree.is_published_all_depth(device.identifier) or
                      self.equipment_tree.is_published_all_breadth(device.identifier))):
                 # Schedule first publish at end of first polling cycle to guarantee all points should have data.
-                start_all_datatime = max(poller.start_all_datetime for poller in self.poll_schedulers.values())
+                start_all_datatime = max((poller.start_all_datetime for poller in self.poll_schedulers.values()),
+                                         default=get_aware_utc_now())
                 self.publishers[device] = self.core.schedule(
                     periodic(device.all_publish_interval, start=start_all_datatime), self._all_publish, device
                 )
@@ -440,45 +570,54 @@ class PlatformDriverAgent(Agent):
     ###############
 
     @RPC.export
-    def get(self, topic: str | Sequence[str] | Set[str] = None, regex: str = None) -> tuple[dict, dict]:
+    def get(self, topic: str | Sequence[str] | Set[str] = None, regex: str = None, **kwargs) -> tuple[dict, dict]:
+        """Read the selected points. Keyword arguments not named here are interface-specific read options (e.g.
+        BACnet's on_property) and are passed through to the interface unchanged."""
         # Find set of points to query and organize by remote:
         query_plan = self.build_query_plan(topic, regex)
-        return self._get(query_plan)
+        return self._get(query_plan, **kwargs)
 
     @RPC.export
-    def semantic_get(self, query: str) -> tuple[dict, dict]:
+    def semantic_get(self, query: str, **kwargs) -> tuple[dict, dict]:
         exact_matches = self.semantic_query(query)
         query_plan = self.build_query_plan(exact_matches)
-        return self._get(query_plan)
+        return self._get(query_plan, **kwargs)
 
-    def _get(self, query_plan: dict[DriverAgent, Set[PointNode]]):
-        """Make query for selected points on each remote"""
+    def _get(self, query_plan: dict[DriverAgent, Set[PointNode]], **kwargs):
+        """Make query for selected points on each remote. ``kwargs`` are interface-specific read options."""
         results, errors = {}, {}
         for (remote, point_set) in query_plan.items():
-            q_return_values, q_return_errors = remote.get_multiple_points([p.identifier for p in point_set])
-            for topic, val in q_return_values.items():
-                node = self.equipment_tree.get_node(topic)
-                if node:
-                    node.last_value = val
+            q_return_values, q_return_errors = remote.get_multiple_points([p.identifier for p in point_set], **kwargs)
+            if not kwargs:
+                # Read options select something other than the point's ordinary value (e.g. another BACnet
+                # property), so only an unqualified read may refresh the cached last values.
+                for topic, val in q_return_values.items():
+                    node = self.equipment_tree.get_node(topic)
+                    if node:
+                        node.last_value = val
             results.update(q_return_values)
             errors.update(q_return_errors)
         return results, errors
 
     @RPC.export
     def set(self, value: Any, topic: str | Sequence[str] | Set[str] = None, regex: str = None,
-            confirm_values: bool = False, map_points: bool = False) -> tuple[dict, dict]:
+            confirm_values: bool = False, map_points: bool = False, **kwargs) -> tuple[dict, dict]:
+        """Write the selected points. Keyword arguments not named here are interface-specific write options (e.g.
+        BACnet's priority) and are passed through to the interface unchanged."""
         query_plan = self.build_query_plan(topic, regex)
-        return self._set(value, query_plan, confirm_values, map_points)
+        return self._set(value, query_plan, confirm_values, map_points, **kwargs)
 
     @RPC.export
-    def semantic_set(self, value: Any, query: str, confirm_values: bool = False) -> tuple[dict, dict]:
+    def semantic_set(self, value: Any, query: str, confirm_values: bool = False, **kwargs) -> tuple[dict, dict]:
         exact_matches = self.semantic_query(query)
         query_plan = self.build_query_plan(exact_matches)
-        return self._set(value, query_plan, confirm_values)
+        return self._set(value, query_plan, confirm_values, **kwargs)
 
-    def _set(self, value: Any, query_plan: dict[DriverAgent, Set[PointNode]], confirm_values: bool, map_points=False
-             ) -> tuple[dict, dict]:
-        """Set selected points on each remote"""
+    def _set(self, value: Any, query_plan: dict[DriverAgent, Set[PointNode]], confirm_values: bool, map_points=False,
+             **kwargs) -> tuple[dict, dict]:
+        """Set selected points on each remote. ``kwargs`` are interface-specific write options. The confirming read
+        receives the same options so that it reads what was written (e.g. the same BACnet property); the interface
+        ignores any that do not apply to a read."""
         results, errors = {}, {}
         sender = self.vip.rpc.context.vip_message.peer
         for (remote, point_set) in query_plan.items():
@@ -487,32 +626,43 @@ class PlatformDriverAgent(Agent):
                     self.equipment_tree.raise_on_locks(point, sender)
                 except:
                     pass # TODO: Handle this exception.
-            # TODO: When map_points is True, all topics are sent to all remotes. This is probably wrong.
-            point_value_tuples = list(value.items()) if map_points else [(p.identifier, value) for p in point_set]
-            query_return_results, query_return_errors = remote.set_multiple_points(point_value_tuples)
+            # map_points: value maps each point's topic to its own value; a remote gets only its points' items.
+            point_value_tuples = ([(p.identifier, value[p.identifier]) for p in point_set if p.identifier in value] if map_points
+                                  else [(p.identifier, value) for p in point_set])
+            if not point_value_tuples:
+                continue
+            query_return_results, query_return_errors = remote.set_multiple_points(point_value_tuples, **kwargs)
             results.update(query_return_results)
             errors.update(query_return_errors)
             if confirm_values:
                 # TODO: Should results contain the values read back from the device, or Booleans for success?
-                results.update(remote.get_multiple_points([p.identifier for p in point_set])[0])
+                results.update(remote.get_multiple_points([p.identifier for p in point_set], **kwargs)[0])
+        if map_points:
+            # Topics that match no configured point are not in the plan and never reach a remote; report them as the
+            # interfaces report unknown points of their own.
+            planned = {p.identifier for point_set in query_plan.values() for p in point_set}
+            for topic in value:
+                if topic not in planned and topic not in errors:
+                    errors[topic] = 'Point not configured on device.'
         return results, errors
 
     @RPC.export
-    def revert(self, topic: str | Sequence[str] | Set[str] = None, regex: str = None) -> dict[str, str]:
-              # confirm_values: bool = False) -> dict:
+    def revert(self, topic: str | Sequence[str] | Set[str] = None, regex: str = None, **kwargs) -> dict[str, str]:
+        """Revert the selected points. Keyword arguments not named here are interface-specific revert options (e.g.
+        BACnet's priority) and are passed through to the interface unchanged."""
         query_plan = self.build_query_plan(topic, regex)
-        return self._revert(query_plan)  # , confirm_values)
+        return self._revert(query_plan, **kwargs)  # , confirm_values)
 
     @RPC.export
-    def semantic_revert(self, query: str) -> dict[str, str]:  #, confirm_values: bool = False) -> dict:
+    def semantic_revert(self, query: str, **kwargs) -> dict[str, str]:  #, confirm_values: bool = False) -> dict:
         exact_matches = self.semantic_query(query)
         query_plan = self.build_query_plan(exact_matches)
-        return self._revert(query_plan)  #, confirm_values)
+        return self._revert(query_plan, **kwargs)  #, confirm_values)
 
     @staticmethod
-    def _revert(query_plan) -> dict[str, str]:  #, confirm_values: bool) -> dict[str, str]:
+    def _revert(query_plan, **kwargs) -> dict[str, str]:  #, confirm_values: bool) -> dict[str, str]:
         """
-        Revert each point from query.
+        Revert each point from query. ``kwargs`` are interface-specific revert options.
           If an exception is raised, return it in the error dict.
         """
         # TODO: If it is possible to check values, we may need to do that at the interface level.
@@ -521,7 +671,7 @@ class PlatformDriverAgent(Agent):
         for (remote, point_set) in query_plan.items():
             for point in point_set:
                 try:
-                    remote.revert_point(point.identifier)
+                    remote.revert_point(point.identifier, **kwargs)
                 except Exception as e:
                     # TODO: revert_point may not raise. Does _set_point, typically?  If we make them raise,
                     #  we can return some errors, at least. It may not be possible to check success in all cases.
@@ -598,16 +748,11 @@ class PlatformDriverAgent(Agent):
         self._start(points)
 
     def _start(self, points: Iterable[PointNode]) -> None:
-        updates_required = []
-        for p in points:
-            if self.equipment_tree.is_active(p.identifier):
-                continue
-            else:
-                p.active = True
-                updates_required.append(p)
-    # TODO: Add reschedule_all_on_update option and reschedule all poll_schedulers when true.
-        if updates_required:
-            self._update_polling_schedules(updates_required)
+        started = [p for p in points if not self.equipment_tree.is_active(p.identifier)]
+        for p in started:
+            p.active = True
+        if started:
+            self._update_polling_schedules(started)
 
     @RPC.export
     def stop(self, topic: str | Sequence[str] | Set[str] = None, regex: str = None) -> None:
@@ -621,14 +766,11 @@ class PlatformDriverAgent(Agent):
         self._stop(points)
 
     def _stop(self, points: Iterable[PointNode]) -> None:
-        for p in points:
-            if not self.equipment_tree.is_active(p.identifier):
-                continue
-            else:
-                p.active = False
-                group = self.equipment_tree.get_group(p.identifier)
-                self.poll_schedulers[group].remove_from_schedule(p, self.equipment_tree)
-        # TODO: Add reschedule_all_on_update option and reschedule all poll_schedulers when true.
+        stopped = [p for p in points if self.equipment_tree.is_active(p.identifier)]
+        for p in stopped:
+            p.active = False
+        if stopped:
+            self._reschedule(self._registry().remove_many(stopped))
 
     @RPC.export
     def enable(self, topic: str | Sequence[str] | Set[str] = None, regex: str = None) -> None:
@@ -696,9 +838,70 @@ class PlatformDriverAgent(Agent):
         return self._status(points)
 
     def _status(self, points: Iterable[PointNode]) -> dict:
-        raise NotImplementedError('status is not yet implemented.')
-        # # TODO: Implement _status()
-        # return {'error': 'Status reporting is not yet implemented'}
+        """Per point: whether it is active, its last value and time, whether that is stale, and the error of the latest
+        poll of its remote, if it failed there."""
+        status = {}
+        for point in points:
+            try:
+                remote = self.equipment_tree.get_remote(point.identifier)
+            except Exception:
+                remote = None
+            errors = getattr(getattr(remote, 'health', None), 'point_errors', {}) if remote is not None else {}
+            status[point.identifier] = {
+                'active': self.equipment_tree.is_active(point.identifier),
+                'last_value': point.last_value,
+                'last_updated': point.last_updated.isoformat() if point.last_updated else None,
+                'stale': self.equipment_tree.is_stale(point.identifier),
+                'error': errors.get(point.identifier),
+            }
+        return status
+
+    @RPC.export
+    def health(self, topic: str | Sequence[str] | Set[str] = None, regex: str = None) -> dict:
+        """RPC method
+
+        Health of the remotes behind the selected equipment (every remote when nothing is selected), keyed by device
+        topic: poll and write counters, consecutive failures, the last error, the points that failed in the latest
+        poll, recent events, and whatever the protocol adds (a proxy's connection counters, device identification).
+        """
+        if topic is None and regex is None:
+            devices = list(self.equipment_tree.devices())
+        else:
+            devices = []
+            for point in self.equipment_tree.find_points(topic, regex):
+                device = self.equipment_tree.get_device_node(point.identifier)
+                if device not in devices:
+                    devices.append(device)
+        report = {}
+        for device in devices:
+            remote = device.remote
+            if remote is None:
+                continue
+            try:
+                report[device.identifier] = remote.health_report()
+            except Exception as e:
+                report[device.identifier] = {'status': 'UNKNOWN', 'error': f'health unavailable: {e}'}
+        return report
+
+    def _remote_health_changed(self, health):
+        """A remote started or stopped answering: the agent's own health keeps its status but lists the failing
+        remotes in its context, and an alert is sent for the change so a listener can act on it."""
+        remote_id = str(health.unique_id)
+        if health.status == 'BAD':
+            self._failing_remotes[remote_id] = health.last_error or 'no values returned'
+        else:
+            self._failing_remotes.pop(remote_id, None)
+        try:
+            current = self.vip.health.get_status()
+            current_status = current.get('status') if isinstance(current, dict) else getattr(current, 'status', None)
+            if current_status != STATUS_BAD:
+                context = {'failing_remotes': dict(self._failing_remotes)} if self._failing_remotes else 'All remotes are answering.'
+                self.vip.health.set_status(STATUS_GOOD, context)
+            alert = Status.build(STATUS_BAD if health.status == 'BAD' else STATUS_GOOD,
+                                 context={'remote': remote_id, 'health': health.as_dict()})
+            self.vip.health.send_alert(f'remote/{remote_id}', alert)
+        except Exception as e:
+            _log.debug(f'Unable to report the health of remote {remote_id}: {e}')
 
     @RPC.export
     def add_node(self, node_topic: str, config: dict, update_schedule: bool = True) -> bool:
@@ -710,69 +913,14 @@ class PlatformDriverAgent(Agent):
         return self._remove_equipment(node_topic, None, None, leave_disconnected)
 
     @RPC.export
-    def add_interface(self, interface_name: str, force: bool = False, pre_release: bool = False) -> bool:
-        # TODO: vdrv might want to get the absolute path before calling this, if it is a path.
-        interface_path = Path(interface_name)
-        if interface_path.is_dir():
-            with open(interface_path / 'pyproject.toml', 'rb') as f:
-                ppt = tomllib.load(f)
-            package_name, install_path = ppt['tool']['poetry']['name'], str(interface_path)
-        elif interface_path.is_file() and interface_path.suffix == ".whl":
-            package_name, install_path = str(interface_path.stem).split('-')[0], str(interface_path)
-        else:  # Use package name to get it from PyPI.
-            package_name = install_path = self._interface_package_from_short_name(interface_name)
-        try:
-            distribution('volttron-core')
-            from functools import partial
-            # TODO: This method should probably be moved at least mostly into vctl,
-            #  and it should call the control service directly.
-            #  Otherwise, this may try to package a directory which is on the client here on the server.
-            class Conn:
-                call = partial(self.vip.rpc.call, 'platform.control')
-            arguments = Namespace(connection=Conn(), install_path=install_path,
-                                  force=force, pre_release=pre_release)
-            try:
-                with redirect_stdout(st_out := StringIO()):
-                    install_lib_vctl(arguments)
-                success = True if st_out.getvalue().startswith('Installed') else False
-            except ValueError as e:
-                _log.warning(f'Failed to install interface "{interface_name}": {e}')
-                success = False
-        except PackageNotFoundError:  # Monolithic does not have install-lib. Handle this manually.
-            try:
-                subprocess.run(['pip', 'install', '--no-deps', str(install_path)],
-                               check=True, capture_output=True)
-                exclude_packages = ['python', 'volttron-core', 'volttron-lib-base-driver']
-                if deps := [d for d in requires(package_name) if d.split(' ')[0] not in exclude_packages]:
-                    subprocess.run((['pip', 'install', *deps]), check=True, capture_output=True)
-                success = True
-            except subprocess.CalledProcessError as e:
-                _log.warning(f'Failed to install interface "{interface_name}": {e.stderr}')
-                success = False
-        if success:
-            _log.info(f'Successfully installed {interface_name} driver interface.')
-        return success
-
-    @RPC.export
     def list_interfaces(self) -> list[str]:
-        """Return list of all installed driver interfaces."""
+        """Return list of all installed driver interfaces, including any installed since the driver started."""
+        refresh_interfaces()
         try:
             from volttron.driver import interfaces
             return [i.name for i in iter_modules(interfaces.__path__)]
         except ImportError:
             return []
-
-    @RPC.export
-    def remove_interface(self, interface_name: str) -> bool:
-        interface_package = self._interface_package_from_short_name(interface_name)
-        try:
-            distribution('volttron-core')
-            subprocess.run(['poetry', '--directory', 'remove', interface_package], capture_output=True)
-        except PackageNotFoundError:
-            subprocess.run([sys.executable, '-m', 'pip', 'uninstall', interface_package, '--no-input'],
-                           capture_output=True)
-        sp_result = subprocess.run([sys.executable, '-m', 'pip', 'show', interface_package], capture_output=True)
-        return True if sp_result.returncode else False
 
     @RPC.export
     def list_topics(self, topic: str, regex: str = None,
@@ -890,80 +1038,109 @@ class PlatformDriverAgent(Agent):
     #-------------------
     # Legacy RPC Methods
     #-------------------
+    # These methods keep the RPC interfaces of the monolithic Platform Driver and of the monolithic Actuator, which
+    # addressed points differently:
+    #   driver:   (path, point_name, ...)           path is the device topic, point_name the bare point name.
+    #   actuator: (requester_id, topic[, point], ...) topic is the full point topic (or the device topic when point
+    #             is given); requester_id was ignored by the actuator and is ignored here.
+    # Each method accepts both positional shapes and both sets of keyword names. Where the positional count does not
+    # settle which shape was used, the two readings are resolved against the equipment tree (see _legacy_point_id).
+
+    def _legacy_point_id(self, method: str, positionals: tuple, topic: str | None = None, point: str | None = None
+                         ) -> str:
+        """Return the equipment identifier addressed by a legacy point RPC.
+
+        :param method: calling RPC method name, for the deprecation message.
+        :param positionals: the topic-like positional arguments in the order received (excluding values).
+        :param topic: the actuator's ``topic`` keyword, if given. Wins over positionals.
+        :param point: the actuator's ``point`` keyword, if given.
+        """
+        if topic is not None:
+            return self._equipment_id(topic, point)
+        if len(positionals) >= 3:
+            # Only the actuator sends three topic-like positionals: (requester_id, topic, point).
+            self._log_actuator_style(method)
+            return self._equipment_id(positionals[1], positionals[2])
+        if len(positionals) == 2:
+            first, second = positionals
+            if point is not None:
+                # (requester_id, topic, point=...): the driver form has no point keyword.
+                self._log_actuator_style(method)
+                return self._equipment_id(second, point)
+            driver_id = self._equipment_id(first, second)      # (path, point_name)
+            if self.equipment_tree.get_node(driver_id):
+                return driver_id
+            actuator_id = self._equipment_id(second)           # (requester_id, 'device/point')
+            if self.equipment_tree.get_node(actuator_id):
+                self._log_actuator_style(method)
+                return actuator_id
+            return driver_id   # Neither reading names known equipment; report the driver reading as not found.
+        if len(positionals) == 1:
+            # The actuator's combined topic, optionally with the point keyword.
+            return self._equipment_id(positionals[0], point)
+        raise TypeError(f'{method}() requires a topic.')
+
+    @staticmethod
+    def _log_actuator_style(method: str):
+        replacement = {'get_point': 'get', 'set_point': 'set', 'revert_point': 'revert', 'revert_device': 'revert',
+                       'set_multiple_points': 'set', 'get_multiple_points': 'get'}.get(method, 'get/set/revert')
+        _log.info(f'Deprecated actuator-style arguments detected in {method}(). '
+                  f'Please consider converting code to use the {replacement}() method.')
+
+    @staticmethod
+    def _present(*values) -> tuple:
+        """The leading run of non-None positionals (a None means the argument was not passed)."""
+        out = []
+        for v in values:
+            if v is None:
+                break
+            out.append(v)
+        return tuple(out)
+
     @RPC.export
-    def get_point(self, path: str = None, point_name: str = None, **kwargs) -> Any:
+    def get_point(self, path: str = None, point_name: str = None, *args, topic: str = None, point: str = None,
+                  requester_id: str = None, **kwargs) -> Any:
         """
         RPC method
 
         Gets up-to-date value of a specific point on a device.
         Does not require the device be scheduled.
 
-        :param path: The topic of the point to grab in the
-                      format <device topic>/<point name>
-
-                      Only the <device topic> if point is specified.
-        :param point_name: Point on the device. Assumes topic includes point name if omitted.
-        :param kwargs: Any driver specific parameters
-        :type path: str
+        Accepts the monolithic driver's ``(path, point_name)`` and the actuator's ``(topic[, point])`` forms, as
+        positionals or by keyword. ``requester_id`` is accepted and ignored.
         :returns: point value
-        :rtype: any base python type"""
-
-        # Support for old-actuator-style keyword arguments.
-        path = path if path else kwargs.get('topic', None)
-        point_name = point_name if point_name else kwargs.get('point', None)
-        if path is None:
-            # DEPRECATED: Only allows topic to be None to permit use of old-actuator-style keyword argument "topic".
-            raise TypeError('Argument "path" is required.')
-
-        point_name = self._equipment_id(path, point_name)
-        node = self.equipment_tree.get_node(point_name)
+        :rtype: any base python type
+        """
+        equip_id = self._legacy_point_id('get_point', self._present(path, point_name) + args, topic, point)
+        node = self.equipment_tree.get_node(equip_id)
         if not node:
-            raise ValueError(f'No equipment found for topic: {point_name}')
+            raise ValueError(f'No equipment found for topic: {equip_id}')
         remote = self.equipment_tree.get_remote(node.identifier)
         if not remote:
-            raise ValueError(f'No remote found for topic: {point_name}')
-        return remote.get_point(point_name, **kwargs)
+            raise ValueError(f'No remote found for topic: {equip_id}')
+        return remote.get_point(equip_id, **kwargs)
 
     @RPC.export
-    def set_point(self, path: str, point_name: str | None, value: Any, *args, **kwargs) -> Any:
+    def set_point(self, path: str = None, point_name: str = None, value: Any = None, *args, topic: str = None,
+                  point: str = None, requester_id: str = None, **kwargs) -> Any:
         """RPC method
 
         Sets the value of a specific point on a device.
         Requires the device be scheduled by the calling agent.
 
-        :param path: The topic of the point to set in the
-                      format <device topic>/<point name>
-                      Only the <device topic> if point is specified.
-        :param value: Value to set point to.
-        :param point_name: Point on the device.
-        :param kwargs: Any driver specific parameters
-        :type path: str
-        :type value: any basic python type
-        :type point_name: str
+        Accepts the monolithic driver's ``(path, point_name, value)`` and the actuator's
+        ``(requester_id, topic, value[, point])`` forms, as positionals or by keyword. ``requester_id`` is ignored;
+        the VIP identity of the caller is used.
         :returns: value point was actually set to. Usually invalid values
                 cause an error but some drivers (MODBUS) will return a
-                different
-                value with what the value was actually set to.
+                different value with what the value was actually set to.
         :rtype: any base python type
 
         .. warning:: Calling will raise a ReservationLockError if another agent has already scheduled
         this device for the present time."""
-
         sender = self.vip.rpc.context.vip_message.peer
-
-        # Support for old-actuator-style arguments.
-        topic = kwargs.get('topic')
-        if topic:
-            path = topic
-        elif path == sender or len(args) > 0:
-            # Function was likely called with actuator-style positional arguments. Reassign variables to match.
-            _log.info('Deprecated actuator-style positional arguments detected in set_point().'
-                      ' Please consider converting code to use set() method.')
-            path, point_name = (point_name, args[0]) if len(args) >= 1 else point_name, None
-        point_name = point_name if point_name else kwargs.get('point', None)
-
-        point_name = self._equipment_id(path, point_name)
-        return self._set_point(point_name, value, sender, **kwargs)
+        equip_id = self._legacy_point_id('set_point', self._present(path, point_name) + args, topic, point)
+        return self._set_point(equip_id, value, sender, **kwargs)
 
     def _set_point(self, topic, value, sender, **kwargs):
         node: EquipmentNode = self.equipment_tree.get_node(topic)
@@ -980,98 +1157,105 @@ class PlatformDriverAgent(Agent):
         return result
 
     @RPC.export
-    def scrape_all(self, topic: str) -> dict:
+    def scrape_all(self, path: str = None, topic: str = None, **kwargs) -> dict:
         """RPC method
 
-        Get all points from a device.
-
-        :param topic: Device topic
-        :returns: Dictionary of points to values
+        Get all points from a device. The device topic may be passed as ``path`` (driver) or ``topic`` (actuator).
         """
         _log.info('Call to deprecated RPC method "scrape_all". This method has been superseded by the "get" method'
                   ' and will be removed in a future version. Please update to the newer method.')
-        path = self._equipment_id(topic, None)
-        return self.get(topic=path)[0]
+        device = topic if topic is not None else path
+        if device is None:
+            raise TypeError('scrape_all() requires a device topic.')
+        return self.get(topic=self._equipment_id(device, None), **kwargs)[0]
 
     @RPC.export
-    def get_multiple_points(self, path: str | Sequence[str | Sequence] = None, point_names = None,
+    def get_multiple_points(self, path: str | Sequence[str | Sequence] = None, point_names: Sequence[str] = None,
+                            *args, topics: Sequence[str | Sequence] = None, requester_id: str = None,
                             **kwargs) -> tuple[dict, dict]:
         """RPC method
 
         Get multiple points on multiple devices. Makes a single
         RPC call to the platform driver per device.
 
-        :param path: A topic (with or without point names), a list of full topics (with point names),
-         or a list of [device, point] pairs.
-        :param point_names: A Sequence of point names associated with the given path.
-        :param kwargs: Any driver specific parameters
-
-        :returns: Dictionary of points to values and dictionary of points to errors
+        Accepts the monolithic driver's ``(path, point_names)`` form, where path is one device topic and point_names
+        its bare point names, and the actuator's ``(topics)`` form, where topics is a list of full point topics
+        or of ``[device, point]`` pairs. ``requester_id`` is accepted and ignored.
+        :returns: Tuple of dictionaries to results and any errors
+        :rtype: (dict, dict)
 
         .. warning:: This method does not require that all points be returned
                      successfully. Check that the error dictionary is empty.
         """
-
-        # Support for actuator-style keyword arguments.
-        topics = path if path else kwargs.get('topics', None)
         if topics is None:
-            # path is allowed to be None to permit use of old-actuator-style keyword argument "topics".
+            topics = path
+        if topics is None:
             raise TypeError('Argument "path" is required.')
-
         errors = {}
         devices = set()
         if isinstance(topics, str):
             if not point_names:
-                devices.add(topics)
-            else:
-                for point in point_names:
-                    devices.add(self._equipment_id(topics, point))
+                # A device topic alone: read every point beneath it (a pattern query, not an exact match).
+                return self.get(topic=self._equipment_id(topics), **kwargs)
+            for point in point_names:
+                devices.add(self._equipment_id(topics, point))
         elif isinstance(topics, Sequence):
             for topic in topics:
                 if isinstance(topic, str):
                     devices.add(self._equipment_id(topic))
-                elif isinstance(topic, Sequence) and len(topic) == 2:
-                    devices.add(self._equipment_id(*topic))
+                elif isinstance(topic, Sequence) and len(topic) >= 2:
+                    devices.add(self._equipment_id(topic[0], topic[1]))
                 else:
                     e = ValueError("Invalid topic: {}".format(topic))
                     errors[repr(topic)] = repr(e)
-
-        results, query_errors = self.get(devices)
+        else:
+            raise TypeError(f'Invalid topics argument: {topics!r}')
+        results, query_errors = self.get(devices, **kwargs)
         errors.update(query_errors)
         return results, errors
 
     @RPC.export
-    def set_multiple_points(self, path: str, point_names_values: list[tuple[str, Any]], **kwargs) -> dict:
+    def set_multiple_points(self, path: str = None, point_names_values: Sequence[Sequence] = None, *args,
+                            topics_values: Sequence[Sequence] = None, requester_id: str = None, **kwargs) -> dict:
         """RPC method
 
         Set values on multiple set points at once. If global override is condition is set,raise OverrideError exception.
-        :param path: device path
-        :type path: str
-        :param point_names_values: list of points and corresponding values
-        :type point_names_values: list of tuples
-        :param kwargs: additional arguments for the device
-        :type kwargs: arguments pointer
+
+        Accepts the monolithic driver's ``(path, point_names_values)`` form, where path is one device topic and the
+        items are ``(point_name, value)``, and the actuator's ``(requester_id, topics_values)`` form, where the items
+        are ``(topic, value)`` with topic a full point topic or a ``[device, point]`` pair. The driver form is
+        recognised when path names a device in the equipment tree; ``requester_id`` is ignored.
+        :returns: Dictionary of points to any exceptions raised
+        :rtype: dict
         """
         errors = {}
         topic_value_map = {}
-        sender = self.vip.rpc.context.vip_message.peer
-        # Support for old-actuator-style positional arguments so long as sender matches rpc peer.
-        topics_values = kwargs.get('topics_values')
-        if path == sender or topics_values is not None:  # Method was called with old-actuator-style arguments.
-            topics_values = topics_values if topics_values else point_names_values
+        if topics_values is None:
+            if point_names_values is None:
+                raise TypeError("set_multiple_points() missing 1 required positional argument: 'point_names_values'")
+            if path is None:
+                # Bare point names cannot be resolved without their device; actuator callers use topics_values=.
+                raise TypeError("set_multiple_points() missing 1 required positional argument: 'path'")
+            topics_values = point_names_values
+        driver_style = (topics_values is point_names_values and path is not None
+                        and self.equipment_tree.get_node(self._equipment_id(path)) is not None
+                        and not any(isinstance(t, Sequence) and not isinstance(t, str) for t, _ in topics_values))
+        if driver_style:
+            for point, value in topics_values:
+                topic_value_map[self._equipment_id(path, point)] = value
+        else:
+            if path is not None and topics_values is point_names_values:
+                self._log_actuator_style('set_multiple_points')
             for topic, value in topics_values:
                 if isinstance(topic, str):
-                    topic_value_map[self._equipment_id(topic, None)] = value
-                elif isinstance(topic, Sequence) and len(topic) == 1:
-                    topic_value_map[self._equipment_id(*topic)] = value
+                    topic_value_map[self._equipment_id(topic)] = value
+                elif isinstance(topic, Sequence) and len(topic) >= 2:
+                    topic_value_map[self._equipment_id(topic[0], topic[1])] = value
                 else:
                     e = ValueError("Invalid topic: {}".format(topic))
                     errors[str(topic)] = repr(e)
-        else:  # Assume method was called with old-driver-style arguments.
-            for point, value in point_names_values:
-                topic_value_map[self._equipment_id(path, point)] = value
-
-        _, ret_errors = self.set(topic_value_map, map_points=True, **kwargs)
+        # Only the mapped points are planned (an unqualified query would plan every point of every remote).
+        _, ret_errors = self.set(topic_value_map, topic=list(topic_value_map), map_points=True, **kwargs)
         errors.update(ret_errors)
         return errors
 
@@ -1096,7 +1280,8 @@ class PlatformDriverAgent(Agent):
                     gevent.sleep(self.config.remote_heartbeat_interval / len(self.equipment_tree.remotes))
 
     @RPC.export
-    def revert_point(self, path: str, point_name: str, **kwargs):
+    def revert_point(self, path: str = None, point_name: str = None, *args, topic: str = None, point: str = None,
+                     requester_id: str = None, **kwargs):
         """RPC method
 
         Revert the set point to default state/value.
@@ -1104,26 +1289,12 @@ class PlatformDriverAgent(Agent):
         If topic has been reserved by another user
         or if it is not reserved but reservations are required,
          raise ReservationLockError exception.
-        :param path: device path
-        :type path: str
-        :param point_name: set point to revert
-        :type point_name: str
-        :param kwargs: additional arguments for the device
-        :type kwargs: arguments pointer
+
+        Accepts the monolithic driver's ``(path, point_name)`` and the actuator's ``(requester_id, topic[, point])``
+        forms, as positionals or by keyword. ``requester_id`` is ignored; the VIP identity of the caller is used.
         """
         sender = self.vip.rpc.context.vip_message.peer
-
-        # Support for old-actuator-style arguments.
-        topic = kwargs.get('topic')
-        if topic:
-            path, point_name = topic, None
-        elif path == sender:
-            # Function was likely called with actuator-style positional arguments. Reassign variables to match.
-            _log.info('Deprecated actuator-style positional arguments detected in revert_point().'
-                      ' Please consider converting code to use revert() method.')
-            path, point_name = point_name, None
-
-        equip_id = self._equipment_id(path, point_name)
+        equip_id = self._legacy_point_id('revert_point', self._present(path, point_name) + args, topic, point)
         node = self.equipment_tree.get_node(equip_id)
         if not node:
             raise ValueError(f'No equipment found for topic: {equip_id}')
@@ -1135,32 +1306,30 @@ class PlatformDriverAgent(Agent):
         self._push_result_topic_pair(REVERT_POINT_RESPONSE_PREFIX, equip_id, headers, None)
 
     @RPC.export
-    def revert_device(self, path: str, *args, **kwargs):
+    def revert_device(self, path: str = None, *args, topic: str = None, requester_id: str = None, **kwargs):
         """RPC method
 
         Revert all the set point values of the device to default state/values. If global override is condition is set,
         raise OverrideError exception.
-        :param path: device path
-        :type path: str
-        :param kwargs: additional arguments for the device
-        :type kwargs: arguments pointer
+
+        Accepts the monolithic driver's ``(path)`` and the actuator's ``(requester_id, topic)`` forms, as positionals
+        or by keyword. ``requester_id`` is ignored; the VIP identity of the caller is used.
         """
         sender = self.vip.rpc.context.vip_message.peer
-
-        # Support for old-actuator-style arguments.
-        topic = kwargs.get('topic')
-        if topic:
-            path = topic
-        elif path == sender and len(args) > 0:
-            # Function was likely called with actuator-style positional arguments. Reassign variables to match.
-            _log.info('Deprecated actuator-style positional arguments detected in revert_device().'
-                      ' Please consider converting code to use revert() method.')
-            path = args[0]
-
-        self.revert(self._equipment_id(path, None))
+        if topic is not None:
+            device = topic
+        elif args:
+            # Two positionals can only be the actuator's (requester_id, topic).
+            self._log_actuator_style('revert_device')
+            device = args[0]
+        elif path is not None:
+            device = path
+        else:
+            raise TypeError('revert_device() requires a device topic.')
+        self.revert(self._equipment_id(device, None), **kwargs)
 
         headers = self._get_headers(sender)
-        self._push_result_topic_pair(REVERT_DEVICE_RESPONSE_PREFIX, path, headers, None)
+        self._push_result_topic_pair(REVERT_DEVICE_RESPONSE_PREFIX, device, headers, None)
 
     @RPC.export
     def request_new_schedule(self, _, task_id: str, priority: str,
@@ -1534,13 +1703,6 @@ class PlatformDriverAgent(Agent):
         }
         self.vip.pubsub.publish('pubsub', RESERVATION_RESULT_TOPIC, headers=headers, message=results)
         return results
-
-    @staticmethod
-    def _interface_package_from_short_name(interface_name):
-        if interface_name.startswith('volttron-lib-') and interface_name.endswith('-driver'):
-            return interface_name
-        else:
-            return f'volttron-lib-{interface_name}-driver'
 
     def _push_result_topic_pair(self, prefix: str, point: str, headers: dict, value: Any):
         topic = normtopic('/'.join([prefix, point]))

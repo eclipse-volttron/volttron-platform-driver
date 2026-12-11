@@ -69,6 +69,7 @@ def test_sources(tmp_path):
 
 def test_modular_install_goes_through_the_control_service(monkeypatch, conn, install_lib):
     monkeypatch.setattr(parser, '_modular', lambda: True)
+    monkeypatch.setattr(parser, '_installed_requirements', lambda name: ['volttron-lib-base-driver>=2.0'])
     assert parser.driver_interface_install(opts('modbus', force=True, pre_release=True)) is True
     assert install_lib == [(parser.CONTROL, 'volttron-lib-modbus-driver', True, True)]
     assert conn.peer == parser.PEER                            # restored for the driver commands that follow
@@ -79,6 +80,61 @@ def test_modular_install_failure_is_reported(monkeypatch, conn, install_lib, cap
     assert parser.driver_interface_install(opts('broken')) is False
     assert 'Failed to install driver interface broken' in capsys.readouterr().err
     assert conn.peer == parser.PEER
+
+
+# ------------------------------------------------------------------ only driver interfaces are installed (#93)
+def _project(tmp_path, name, dependencies):
+    d = tmp_path / name; d.mkdir()
+    deps = "".join(f'"{dep}" = "*"\n' for dep in dependencies)
+    (d / 'pyproject.toml').write_text(f'[tool.poetry]\nname = "{name}"\n\n[tool.poetry.dependencies]\n{deps}')
+    return d
+
+
+def _wheel(tmp_path, name, requires):
+    import zipfile
+    path = tmp_path / f'{name.replace("-", "_")}-1.0-py3-none-any.whl'
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr(f'{name.replace("-", "_")}-1.0.dist-info/METADATA',
+                   f'Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n' + ''.join(f'Requires-Dist: {r}\n' for r in requires))
+    return path
+
+
+def test_the_declared_requirements_of_a_directory_and_a_wheel(tmp_path):
+    pep621 = tmp_path / 'pep621'; pep621.mkdir()
+    (pep621 / 'pyproject.toml').write_text('[project]\nname = "volttron-lib-y-driver"\n'
+                                           'dependencies = ["volttron-lib-base-driver>=2.0", "pymodbus"]\n')
+    assert parser.is_interface(parser.source_requirements(str(pep621)))
+    assert parser.is_interface(parser.source_requirements(str(_project(tmp_path, 'p', ['Volttron_Lib_Base_Driver']))))
+    assert parser.is_interface(parser.source_requirements(str(_wheel(tmp_path, 'w', ['volttron-lib-base-driver (>=2)']))))
+    assert parser.source_requirements('volttron-lib-modbus-driver') is None          # a name: only the index knows
+
+
+def test_a_directory_or_wheel_that_is_not_an_interface_is_refused_before_installing(monkeypatch, conn, install_lib,
+                                                                                    tmp_path, capsys):
+    monkeypatch.setattr(parser, '_pip', lambda *args: pytest.fail('pip ran'))
+    for modular in (True, False):
+        monkeypatch.setattr(parser, '_modular', lambda: modular)
+        assert parser.driver_interface_install(opts(str(_project(tmp_path, f'speech{modular}', ['numpy'])))) is False
+        assert parser.driver_interface_install(opts(str(_wheel(tmp_path, f'other{modular}', ['requests'])))) is False
+    assert install_lib == []
+    assert capsys.readouterr().err.count('does not depend on volttron-lib-base-driver') == 4
+
+
+def test_a_name_that_is_not_an_interface_is_removed_again_on_modular(monkeypatch, conn, install_lib, capsys):
+    monkeypatch.setattr(parser, '_modular', lambda: True)
+    monkeypatch.setattr(parser, '_installed_requirements', lambda name: ['numpy'])
+    assert parser.driver_interface_install(opts('volttron-lib-speech-driver')) is False
+    assert conn.calls == [(parser.CONTROL, 'remove_library', ('volttron-lib-speech-driver',), {})]
+    assert 'is not a driver interface' in capsys.readouterr().err and conn.peer == parser.PEER
+
+
+def test_a_name_that_is_not_an_interface_is_uninstalled_before_its_dependencies_on_monolithic(monkeypatch, capsys):
+    monkeypatch.setattr(parser, '_modular', lambda: False)
+    monkeypatch.setattr(parser, '_installed_requirements', lambda name: ['numpy', 'scipy'])
+    runs = []
+    monkeypatch.setattr(parser, '_pip', lambda *args: runs.append(args))
+    assert parser.driver_interface_install(opts('volttron-lib-speech-driver')) is False
+    assert runs == [('install', '--no-deps', 'volttron-lib-speech-driver'), ('uninstall', '-y', 'volttron-lib-speech-driver')]
 
 
 def test_modular_remove_goes_through_the_control_service(monkeypatch, conn):

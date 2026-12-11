@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import time
+import zipfile
 
 from contextlib import contextmanager
 from pathlib import Path
@@ -26,6 +27,8 @@ PEER = 'platform.driver'
 CONTROL = 'platform.control'
 # Requirements of an interface library that the platform already provides: not installed again on Monolithic.
 PROVIDED = ('python', 'volttron', 'volttron-core', 'volttron-lib-base-driver')
+# Every driver interface depends on the base driver: the check that something is an interface (#93).
+BASE_DRIVER = 'volttron-lib-base-driver'
 _log = logging.getLogger(os.path.basename(sys.argv[0]) if __name__ == "__main__" else __name__)
 _standalone_connection = None
 
@@ -253,6 +256,60 @@ def _control(opts):
         conn.peer = previous
 
 
+def _canonical(name: str) -> str:
+    return re.sub(r'[-_.]+', '-', name).lower()
+
+
+def _requirement_names(requirements) -> set[str]:
+    """The distribution names in requirement strings (``pymodbus>=3.6``, ``volttron (>=9.0)``) or poetry keys."""
+    names = set()
+    for requirement in requirements or ():
+        if match := re.match(r'\s*([A-Za-z0-9][A-Za-z0-9._-]*)', str(requirement)):
+            names.add(_canonical(match[1]))
+    return names
+
+
+def source_requirements(source: str) -> list[str] | None:
+    """The requirements a project directory or a wheel declares, read without installing it; None for a name, which
+    only the package index knows."""
+    path = Path(source)
+    if path.is_dir():
+        try:
+            import tomllib
+        except ImportError:                                     # Python 3.10
+            import tomli as tomllib
+        project = tomllib.loads((path / 'pyproject.toml').read_text())
+        return [*project.get('project', {}).get('dependencies', []),
+                *project.get('tool', {}).get('poetry', {}).get('dependencies', {})]
+    if path.is_file() and path.suffix == '.whl':
+        with zipfile.ZipFile(path) as wheel:
+            metadata_file = next((n for n in wheel.namelist() if n.endswith('.dist-info/METADATA')), None)
+            if metadata_file is None:
+                return []
+            lines = wheel.read(metadata_file).decode('utf-8', 'replace').splitlines()
+        return [line.split(':', 1)[1].strip() for line in lines if line.startswith('Requires-Dist:')]
+    return None
+
+
+def is_interface(requirements) -> bool:
+    return BASE_DRIVER in _requirement_names(requirements)
+
+
+def _not_an_interface(name: str) -> ValueError:
+    return ValueError(f'{name} does not depend on {BASE_DRIVER}, so it is not a driver interface; nothing was installed')
+
+
+def _installed_requirements(distribution: str) -> list[str] | None:
+    """The requirements of a distribution just installed into this environment, or None if it is not here."""
+    import importlib
+    from importlib.metadata import PackageNotFoundError, requires
+    importlib.invalidate_caches()
+    try:
+        return requires(distribution) or []
+    except PackageNotFoundError:
+        return None
+
+
 def _monolithic_environment() -> bool:
     """Whether this interpreter's environment holds Monolithic VOLTTRON (the ``volttron`` distribution)."""
     from importlib.metadata import PackageNotFoundError, distribution
@@ -278,17 +335,26 @@ def driver_interface_install(opts):
     in this environment, which is the platform's (vdrv is installed into it)."""
     distribution, source = interface_source(opts.name)
     try:
+        declared = source_requirements(source)
+        if declared is not None and not is_interface(declared):
+            raise _not_an_interface(opts.name)                  # a directory or wheel: refused before installing
         if _modular():
             from volttron.client.commands.install_parser import install_lib_vctl
             with _control(opts) as conn:
                 install_lib_vctl(argparse.Namespace(connection=conn, install_path=source, force=opts.force,
                                                     pre_release=opts.pre_release))
+                if declared is None and not is_interface(_installed_requirements(distribution)):
+                    conn.call('remove_library', distribution)   # a name: only the index knew what it was
+                    raise _not_an_interface(opts.name)
         else:
             _pip('install', '--no-deps', *(['--force-reinstall'] if opts.force else []),
                  *(['--pre'] if opts.pre_release else []), source)
-            from importlib.metadata import requires
-            names = lambda r: re.match(r'[A-Za-z0-9._-]+', r)[0].lower().replace('_', '-')      # noqa: E731
-            if deps := [r for r in (requires(distribution) or []) if 'extra ==' not in r and names(r) not in PROVIDED]:
+            requirements = _installed_requirements(distribution) or []
+            if not is_interface(requirements):
+                _pip('uninstall', '-y', distribution)           # before any of its dependencies are installed
+                raise _not_an_interface(opts.name)
+            deps = [r for r in requirements if 'extra ==' not in r and not _requirement_names([r]) & set(PROVIDED)]
+            if deps:
                 _pip('install', *deps)
     except (ValueError, subprocess.CalledProcessError) as e:
         sys.stderr.write(f'Failed to install driver interface {opts.name}: {getattr(e, "stderr", None) or e}\n')

@@ -31,11 +31,11 @@ from subprocess import run
 try:
     import tomli
 except ModuleNotFoundError:
-    run(["pip", "install", "tomli"], check=True)
+    run([sys.executable, "-m", "pip", "install", "tomli"], check=True)
     import tomli
 
 # Install Base Driver library without dependencies to avoid pulling in volttron-core.
-run(['pip', 'install', '--no-deps', 'volttron-lib-base-driver>=2.0.0rc2'], check=True)
+run([sys.executable, '-m', 'pip', 'install', '--no-deps', 'volttron-lib-base-driver>=2.0.0rc2'], check=True)
 
 # Discover dependencies from metadata in the newly installed volttron-lib-base-driver package.
 exclude_packages = ['python', 'volttron-core', 'volttron-lib-base-driver']
@@ -49,7 +49,7 @@ agent_deps = [f'{d}{v}' for d, v in ppt['tool']['poetry'].get('dependencies', {}
 
 # Install all dependencies.
 deps = base_deps + agent_deps
-run(['pip', 'install', *deps], check=True)
+run([sys.executable, '-m', 'pip', 'install', *deps], check=True)
 
 MAIN_MODULE = 'agent'
 
